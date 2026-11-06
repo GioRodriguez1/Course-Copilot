@@ -23,7 +23,8 @@ class AgentRun(Base):
     agent_id: Mapped[str] = mapped_column(String(64), index=True)
     # queued | running | verifying | succeeded | failed
     status: Mapped[str] = mapped_column(String(16), default="queued")
-    # What caused this run: resource_change | on_demand | upstream_update | manual
+    # What caused this run: resource_change | on_demand | upstream_update |
+    # upstream_dependency (run inline to feed a dependent) | manual
     trigger: Mapped[str] = mapped_column(String(24), default="on_demand")
     # Hash of the resolved input state (resource item ids + content hashes,
     # plus upstream run ids). Two runs with equal fingerprints saw identical

@@ -7,8 +7,10 @@ before an agent runs, its transitive upstreams are ordered topologically
 upstream is executed first, and the agent receives its direct upstreams'
 verified output. Upstreams that aren't installed resolve to no output.
 
-Still marked STUDENT WORK below: the `on_upstream_update` trigger path
-(re-running dependents when an upstream's output changes). Staff-authored mystery agents with
+Staleness and caching follow the whole chain: an agent is stale when its
+own inputs, its upstreams' output, or anything further upstream changed.
+When a run produces new output, agents with trigger="on_upstream_update"
+that depend on it are requested again. Staff-authored mystery agents with
 real dependencies are dropped into `app/agents/` at grading time and must
 work with ZERO changes required of them — only your harness generalizes.
 """
@@ -128,15 +130,14 @@ def latest_output_run(db: Session, agent_id: str) -> AgentRun | None:
     return latest
 
 
-def is_stale(db: Session, agent_id: str) -> bool:
-    """True when the latest materialized output no longer matches current inputs.
+def _own_inputs_changed(db: Session, manifest: AgentManifest) -> bool:
+    """True when this agent's own inputs differ from its last materialized run.
 
-    Inputs include the upstream runs currently on offer, so a dependent goes
-    stale as soon as one of its upstreams produces new output.
+    "Own inputs" are its resources plus the upstream runs currently on
+    offer, so a dependent goes stale as soon as an upstream produces new
+    output. It does NOT look further up the chain; see is_stale for that.
     """
-    registry = get_registry()
-    manifest = registry.get(agent_id).manifest
-    last = _latest_materialized_run(db, agent_id)
+    last = _latest_materialized_run(db, manifest.agent_id)
     if last is None:
         return True
     resolved = resolve_resources(db, manifest)
@@ -144,6 +145,33 @@ def is_stale(db: Session, agent_id: str) -> bool:
     return compute_fingerprint(
         manifest, resolved, upstream_ids, last.request_payload
     ) != (last.input_fingerprint)
+
+
+def _upstream_chain_stale(db: Session, manifest: AgentManifest) -> bool:
+    """True when any transitive upstream would produce different output now.
+
+    Covers an upstream whose resources changed but which hasn't re-run yet:
+    its run id is unchanged, yet everything downstream of it is already out
+    of date. A dependency cycle counts as stale (the run is then rejected
+    with a clear error rather than served from cache).
+    """
+    try:
+        order = upstream_execution_order(manifest)
+    except DependencyCycleError:
+        return True
+    registry = get_registry()
+    return any(
+        _own_inputs_changed(db, registry.get(upstream_id).manifest)
+        for upstream_id in order
+    )
+
+
+def is_stale(db: Session, agent_id: str) -> bool:
+    """True when the agent's latest output no longer reflects current inputs:
+    its own resources, its upstreams' current output, or anything further up
+    the dependency chain that has changed but not yet re-run."""
+    manifest = get_registry().get(agent_id).manifest
+    return _own_inputs_changed(db, manifest) or _upstream_chain_stale(db, manifest)
 
 
 # ── Upstream dependencies ────────────────────────────────────────────────────
@@ -253,8 +281,15 @@ def resolve_upstream_outputs(
     order = upstream_execution_order(manifest)
 
     if llm is not None:
+        registry = get_registry()
+        # Agents this call refreshes itself; propagation from the inline
+        # upstream runs must not also enqueue them (a duplicate run of the
+        # same inputs).
+        refreshed_here = set(order) | {manifest.agent_id}
         for upstream_id in order:
-            if not is_stale(db, upstream_id):
+            # Topological order: everything above upstream_id is already
+            # refreshed, so its own inputs are all that matter here.
+            if not _own_inputs_changed(db, registry.get(upstream_id).manifest):
                 continue
             previous = _latest_materialized_run(db, upstream_id)
             upstream_run = AgentRun(
@@ -265,7 +300,9 @@ def resolve_upstream_outputs(
             )
             db.add(upstream_run)
             db.commit()
-            result = execute_run(db, llm, upstream_run.id)
+            result = execute_run(
+                db, llm, upstream_run.id, skip_propagation=refreshed_here
+            )
             if result.status != "succeeded":
                 # Optional dependency: fall back to whatever output it had
                 # before (possibly none) rather than failing the dependent.
@@ -283,28 +320,43 @@ def resolve_upstream_outputs(
     return outputs, run_ids
 
 
-def propagate_upstream_update(db: Session, agent_id: str) -> None:
-    """Re-run dependents after this agent's output changed.
+def propagate_upstream_update(
+    db: Session, agent_id: str, skip: set[str] | None = None
+) -> list[AgentRun]:
+    """Re-run dependents after `agent_id` produced new output.
 
-    ========================= STUDENT WORK (§7) =========================
-    Agents with trigger="on_upstream_update" must re-run when an agent
-    they depend on produces new output. No shipped agent uses this
-    trigger, so the starter only detects the situation and refuses.
-    =====================================================================
+    Every installed agent with trigger="on_upstream_update" that declares
+    `agent_id` as an upstream is requested again (trigger "upstream_update").
+    request_run's fingerprint check decides whether it really runs; when it
+    does and succeeds, its own execute_run propagates further, so updates
+    flow down chains of any depth one hop at a time.
+
+    Skipped: agents in `skip` (refreshed inline by the caller), and agents
+    that already have a queued run: that run resolves upstream output when
+    it executes, so it will pick up this new output anyway.
     """
-    registry = get_registry()
-    dependents = [
-        a.manifest.agent_id
-        for a in registry.all()
-        if a.manifest.trigger == "on_upstream_update"
-        and agent_id in a.manifest.optional_upstream_agents
-    ]
-    if dependents:
-        raise NotImplementedError(
-            f"Agents {dependents} declare trigger='on_upstream_update' on "
-            f"{agent_id!r}; propagating upstream updates is required student "
-            "work — see propagate_upstream_update in app/core/orchestrator.py."
-        )
+    skip = skip or set()
+    runs: list[AgentRun] = []
+    for agent in get_registry().all():
+        manifest = agent.manifest
+        if manifest.trigger != "on_upstream_update":
+            continue
+        if agent_id not in manifest.optional_upstream_agents:
+            continue
+        if manifest.agent_id in skip:
+            continue
+        already_queued = db.scalars(
+            select(AgentRun.id)
+            .where(
+                AgentRun.agent_id == manifest.agent_id,
+                AgentRun.status == "queued",
+            )
+            .limit(1)
+        ).first()
+        if already_queued is not None:
+            continue
+        runs.append(request_run(db, manifest.agent_id, trigger="upstream_update"))
+    return runs
 
 
 # ── Triggering ───────────────────────────────────────────────────────────────
@@ -357,8 +409,13 @@ def request_run(
         last = _latest_materialized_run(db, agent_id)
         if last is not None:
             resolved = resolve_resources(db, manifest)
-            fingerprint = compute_fingerprint(manifest, resolved, {}, request)
-            if fingerprint == last.input_fingerprint:
+            upstream_ids = current_upstream_run_ids(db, manifest)
+            fingerprint = compute_fingerprint(manifest, resolved, upstream_ids, request)
+            # A hit also needs everything further up the chain to be
+            # current; otherwise the reused output reflects stale data.
+            if fingerprint == last.input_fingerprint and not (
+                _upstream_chain_stale(db, manifest)
+            ):
                 hit = AgentRun(
                     agent_id=agent_id,
                     status="succeeded",
@@ -389,8 +446,17 @@ def request_run(
     return run
 
 
-def execute_run(db: Session, llm: LlmClient, run_id: int) -> AgentRun:
-    """Execute one queued agent run: resolve → run → validate → verify → store."""
+def execute_run(
+    db: Session,
+    llm: LlmClient,
+    run_id: int,
+    skip_propagation: set[str] | None = None,
+) -> AgentRun:
+    """Execute one queued agent run: resolve → run → validate → verify → store.
+
+    On success, dependents with trigger="on_upstream_update" are requested,
+    except those in `skip_propagation` (which the caller refreshes itself).
+    """
     run = db.get(AgentRun, run_id)
     if run is None:
         raise KeyError(f"no AgentRun with id {run_id}")
@@ -452,9 +518,6 @@ def execute_run(db: Session, llm: LlmClient, run_id: int) -> AgentRun:
         run.status = "succeeded"
         run.finished_at = datetime.utcnow()
         db.commit()
-
-        propagate_upstream_update(db, run.agent_id)
-        return run
     except Exception as exc:
         db.rollback()
         run.status = "failed"
@@ -463,3 +526,12 @@ def execute_run(db: Session, llm: LlmClient, run_id: int) -> AgentRun:
         db.commit()
         logger.exception("Agent run %s (%s) failed", run.id, run.agent_id)
         return run
+
+    # Outside the try: the run already succeeded, and a problem requesting
+    # its dependents must not retroactively mark it failed.
+    try:
+        propagate_upstream_update(db, run.agent_id, skip=skip_propagation)
+    except Exception:
+        db.rollback()
+        logger.exception("Propagating update from run %s failed", run.id)
+    return run
