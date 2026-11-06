@@ -1,9 +1,8 @@
-"""Resolution, triggering, caching/staleness, and the upstream stub."""
+"""Resolution, triggering, and caching/staleness (upstreams: test_upstream.py)."""
 
 import pytest
 
 from app.core import orchestrator
-from app.core.manifest import AgentManifest
 from app.models import AgentRun, ResourceItemTag
 from tests.conftest import FakeLlm, make_resource
 
@@ -164,22 +163,6 @@ def test_retagging_invalidates_the_cache(db, registry, schedule_resource, enqueu
 
     second = orchestrator.request_run(db, "deadline_agent", trigger="resource_change")
     assert second.from_cache is False
-
-
-def test_upstream_resolution_is_explicit_student_work(db):
-    manifest = AgentManifest(
-        agent_id="needs_upstream",
-        display_name="Downstream",
-        description="depends on deadline_agent output",
-        required_resource_tags=["reading"],
-        optional_upstream_agents=["deadline_agent"],
-        output_archetype="text_block",
-        trigger="on_demand",
-        cacheable=False,
-        dashboard_widget=False,
-    )
-    with pytest.raises(NotImplementedError, match="student work"):
-        orchestrator.resolve_upstream_outputs(db, manifest)
 
 
 def test_malformed_agent_output_fails_the_run_loudly(
