@@ -165,6 +165,46 @@ def test_retagging_invalidates_the_cache(db, registry, schedule_resource, enqueu
     assert second.from_cache is False
 
 
+def test_editing_metadata_invalidates_the_cache(
+    db, registry, schedule_resource, enqueued
+):
+    # agents may filter on item metadata (e.g. the quiz's lecture ranges), so
+    # a metadata-only edit must not serve the old result from cache
+    item = schedule_resource.items[0]
+    llm = FakeLlm(_deadline_responses(item.id, SCHEDULE_TEXT[:50]))
+
+    first = orchestrator.request_run(db, "deadline_agent", trigger="resource_change")
+    orchestrator.execute_run(db, llm, first.id)
+    assert (
+        orchestrator.request_run(db, "deadline_agent", trigger="on_demand").from_cache
+        is True
+    )
+
+    item.meta = {"lecture_number": 12}
+    db.commit()
+
+    after = orchestrator.request_run(db, "deadline_agent", trigger="on_demand")
+    assert after.from_cache is False
+    assert orchestrator.is_stale(db, "deadline_agent") is True
+
+
+def test_fingerprint_ignores_metadata_key_order(db, registry, schedule_resource):
+    manifest = registry.get("deadline_agent").manifest
+    item = schedule_resource.items[0]
+
+    item.meta = {"date": "2026-09-15", "lecture_number": 4}
+    db.commit()
+    before = orchestrator.compute_fingerprint(
+        manifest, orchestrator.resolve_resources(db, manifest), {}, None
+    )
+    item.meta = {"lecture_number": 4, "date": "2026-09-15"}
+    db.commit()
+    after = orchestrator.compute_fingerprint(
+        manifest, orchestrator.resolve_resources(db, manifest), {}, None
+    )
+    assert before == after
+
+
 def test_malformed_agent_output_fails_the_run_loudly(
     db, registry, schedule_resource, enqueued
 ):

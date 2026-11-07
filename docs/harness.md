@@ -51,6 +51,11 @@ What `ctx` provides:
   agent gets; every call is token/cost-logged against the run automatically.
 - `ctx.allowed_tools` — the manifest's optional `tools` list; the only tools
   the tool loop will run for this agent (§5).
+- `ctx.notes` — optional. A dict of run-level disclosures (e.g. "17 of 20
+  requested"). The harness stores it in `verification_summary["agent_notes"]`,
+  never in an output item, so the verifier never judges it. If
+  `notes["empty_message"]` is set and no item survives verification, it
+  becomes `verification_summary["notice"]`. Ignoring it is fine.
 
 ## 2. Output archetypes
 
@@ -82,7 +87,7 @@ mystery agents use them.
   `on_upstream_update` is student work (§4).
 - **Caching (§13's required cost optimization).** For a `cacheable` agent,
   `request_run` fingerprints the currently-resolved inputs (item ids +
-  content hashes + request payload); a match with the last verified run is
+  content hashes + item metadata + request payload); a match with the last verified run is
   recorded as a `from_cache` AgentRun and costs zero LLM calls. The
   Dashboard cost panel reports "N of M requested runs served from cache".
 - **Verification.** Every output item passes the generic grounding check in
