@@ -84,13 +84,18 @@ def compute_fingerprint(
 
     Two runs with equal fingerprints saw identical inputs, so a `cacheable`
     agent may serve the earlier verified result. Membership changes (a
-    resource added, removed, or re-tagged) and content changes both alter
+    resource added, removed, or re-tagged), content changes and metadata
+    edits (lecture number, date, ... which agents may filter on) all alter
     the fingerprint; so does a different on_demand request payload.
     """
     state = {
         "agent_id": manifest.agent_id,
         "items": sorted(
-            (item.id, item.content_hash)
+            (
+                item.id,
+                item.content_hash,
+                json.dumps(item.meta or {}, sort_keys=True, default=str),
+            )
             for items in resolved.values()
             for item in items
         ),
@@ -510,11 +515,22 @@ def execute_run(
             if verdict.status == "dropped":
                 dropped_notes.append(verdict.note or "unsupported")
 
-        run.verification_summary = {
+        summary = {
             "items_total": len(payloads),
             "items_dropped": len(dropped_notes),
             "notes": dropped_notes,
         }
+        # Run-level disclosures the agent recorded in ctx.notes. They are
+        # stored here, never in an output item, so the grounding verifier
+        # never judges them as facts. `empty_message` becomes the run's
+        # notice when no item survives verification (whether the agent
+        # returned nothing or the verifier dropped everything).
+        if ctx.notes:
+            summary["agent_notes"] = ctx.notes
+            empty_message = ctx.notes.get("empty_message")
+            if empty_message and len(dropped_notes) == len(payloads):
+                summary["notice"] = str(empty_message)
+        run.verification_summary = summary
         run.status = "succeeded"
         run.finished_at = datetime.utcnow()
         db.commit()

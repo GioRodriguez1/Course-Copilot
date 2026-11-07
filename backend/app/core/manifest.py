@@ -102,6 +102,13 @@ class AgentContext:
     llm: LLM handle; calls are logged against this run automatically.
     allowed_tools: the manifest's `tools` — the only tools the tool loop
         (app/core/tool_loop.py) will run for this agent.
+    notes: optional run-level disclosures the agent may fill (JSON-safe
+        values only). The harness stores them in the run's
+        `verification_summary["agent_notes"]`, not in any output item, so
+        they are never judged as facts. If `notes["empty_message"]` is set
+        and no item survives verification, it becomes
+        `verification_summary["notice"]`. Agents that ignore it are
+        unaffected.
     """
 
     resources: dict[str, list[ResourceItemView]]
@@ -109,6 +116,7 @@ class AgentContext:
     request: dict | None = None
     llm: BoundLlm | None = None
     allowed_tools: list[str] = field(default_factory=list)
+    notes: dict = field(default_factory=dict)
 
     def all_items(self) -> list[ResourceItemView]:
         """All resolved items, deduplicated, in stable id order."""
