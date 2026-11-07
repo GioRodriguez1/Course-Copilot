@@ -55,6 +55,22 @@ class ResourceOut(BaseModel):
     items: list[ResourceItemOut] = []
 
 
+class CredentialStatus(BaseModel):
+    """Whether a credential is stored — never the credential itself.
+
+    There is deliberately no request schema for saving a token: the PUT
+    endpoint parses its body by hand so a validation error can never echo
+    the token back (FastAPI's default 422 includes the rejected input).
+    """
+
+    credential_ref: str
+    # missing | configured | unusable (stored, but doesn't decrypt with the
+    # current key)
+    status: str
+    updated_at: datetime | None
+    message: str
+
+
 class RunRequest(BaseModel):
     payload: dict | None = None
     # Skip the cache and regenerate even if inputs are unchanged (the
