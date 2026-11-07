@@ -115,6 +115,63 @@ export interface CredentialStatus {
   message: string;
 }
 
+// Quiz page (T6). Questions arrive without their answers; the server scores
+// an attempt and only then returns correct answers for review.
+export interface QuizQuestion {
+  item_id: number;
+  question: string;
+  choices: string[];
+  topic: string;
+  source_refs: SourceRef[];
+}
+
+export interface QuizRun {
+  run_id: number;
+  status: string; // queued | running | verifying | succeeded | failed
+  from_cache: boolean;
+  request_text: string;
+  requested: number | null;
+  adjustments: string[];
+  notice: string | null; // "No quiz: ..." when nothing survived
+  error: string | null;
+  items_dropped: number;
+  questions: QuizQuestion[];
+}
+
+export interface QuizAnswer {
+  item_id: number;
+  answer_index: number | null;
+}
+
+export interface QuizAttemptQuestion {
+  question: string;
+  choices: string[];
+  correct_index: number;
+  student_answer_index: number | null;
+  is_correct: boolean;
+  topic: string;
+  source_refs: SourceRef[];
+}
+
+export interface QuizAttempt {
+  id: number;
+  run_id: number | null;
+  raw_request: string;
+  resolved_scope: Record<string, unknown> | null;
+  score: number;
+  total: number;
+  completed_at: string | null;
+  questions: QuizAttemptQuestion[];
+}
+
+export interface QuizAttemptSummary {
+  id: number;
+  raw_request: string;
+  score: number;
+  total: number;
+  completed_at: string | null;
+}
+
 // Same message format as before; also carries the status and FastAPI's
 // `detail` string (when there is one) for UIs that show it directly.
 export class ApiError extends Error {
@@ -198,6 +255,19 @@ export const api = {
       body: JSON.stringify({ payload: payload ?? null, force }),
     }),
   costs: () => request<CostSummary>("/api/costs/summary"),
+  startQuiz: (text: string, force = false) =>
+    request<QuizRun>("/api/quiz/runs", {
+      method: "POST",
+      body: JSON.stringify({ text, force }),
+    }),
+  quizRun: (runId: number) => request<QuizRun>(`/api/quiz/runs/${runId}`),
+  submitQuiz: (runId: number, answers: QuizAnswer[]) =>
+    request<QuizAttempt>("/api/quiz/attempts", {
+      method: "POST",
+      body: JSON.stringify({ run_id: runId, answers }),
+    }),
+  quizAttempts: () => request<QuizAttemptSummary[]>("/api/quiz/attempts"),
+  quizAttempt: (id: number) => request<QuizAttempt>(`/api/quiz/attempts/${id}`),
   // The GitLab PAT is write-only: it can be saved or replaced, and its
   // status checked, but never read back.
   credentialStatus: (ref = "gitlab-pat") =>
