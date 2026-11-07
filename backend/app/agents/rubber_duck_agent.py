@@ -1,0 +1,587 @@
+"""Rubber Duck study assistant (T8, docs/custom-agent.md).
+
+The student explains a topic in their own words; the agent checks the
+explanation against their course materials and marks each point correct,
+missing or a misconception, with a hint question for every gap. The page
+then lets them revise, reveal the cited correct point, and move on to the
+next topic in slide order.
+
+Two modes, chosen by the request payload (`ctx.request`):
+
+- outline  {"mode": "outline", "lecture": 5}  or  {"mode": "outline",
+  "query": "stacks"}: the topics of one lecture (or of the materials that
+  mention the query), one status_item each, IN SLIDE ORDER. The order is
+  decided in code from where each topic's cited excerpt appears in the
+  materials (lecture number, slides before notes/readings, then offset in
+  the text) — never by the model, whose ordering can't be checked.
+
+- evaluate {"mode": "evaluate", "concept": "stacks", "explanation": "...",
+  "lecture": 5 (optional)}: up to MAX_POINTS feedback items. Each is a
+  status_item whose `detail` is what the course says, with extra fields
+  `state` (correct | missing | misconception), `hint` (a question for a
+  gap) and `student_quote` (the part of the explanation the point is
+  about; absent for a missing point).
+
+What checks what (docs/custom-agent.md, "Why its output is groundable"):
+
+- `detail` and `hint`: the shipped verifier, against the cited excerpt.
+- excerpt really present in the text the model was shown, and
+  `student_quote` really present in the explanation: agent code
+  (structural_problem / quote_in_explanation).
+- the correct / missing / misconception label: a SECOND, separate LLM
+  call that classifies each point without being told the first call's
+  label; any disagreement drops the point.
+
+Claims the materials neither support nor contradict get no item; the page
+marks the parts of the explanation no item quotes as "not checked against
+your materials". Shortfalls are disclosed through ctx.notes (stored in
+verification_summary["agent_notes"], never judged), never padded.
+
+Every piece of student-controlled text — the explanation, the concept, the
+query, resource titles and content — reaches a prompt only inside
+wrap_untrusted markers.
+"""
+
+import re
+
+from pydantic import BaseModel, Field
+
+from app.core.manifest import AgentContext, AgentManifest, ResourceItemView
+from app.core.untrusted import UNTRUSTED_NOTICE, wrap_untrusted
+
+MANIFEST = AgentManifest(
+    agent_id="rubber_duck_agent",
+    display_name="Rubber Duck",
+    description=(
+        "Checks a student's explanation of a topic against their course "
+        "materials, with cited hints, and suggests the next topic in lecture "
+        "order."
+    ),
+    required_resource_tags=["slides", "personal-notes", "reading"],
+    optional_upstream_agents=[],
+    output_archetype="status_item",
+    trigger="on_demand",
+    cacheable=True,
+    dashboard_widget=False,
+    tools=[],
+)
+
+STATES = ("correct", "missing", "misconception")
+MAX_POINTS = 6
+MAX_TOPICS = 12
+MAX_EXPLANATION_CHARS = 4_000
+MAX_EXCERPT_CHARS = 300
+ITEM_CHARS = 6_000  # per resource item, in a prompt
+TOTAL_CHARS = 40_000  # all materials together
+MIN_ITEM_CHARS = 1_500  # smallest useful share when the budget is split
+
+# Tags ranked for ordering: slides define lecture order, notes/readings follow.
+_TAG_RANK = {"slides": 0, "personal-notes": 1, "reading": 2}
+
+
+# ── LLM response schemas ─────────────────────────────────────────────────────
+
+
+class _SourceRef(BaseModel):
+    resource_item_id: int
+    excerpt: str
+
+
+class _Topic(BaseModel):
+    name: str
+    summary: str  # one sentence: what the materials say about it
+    source_ref: _SourceRef
+
+
+class _Outline(BaseModel):
+    topics: list[_Topic]
+
+
+class _Point(BaseModel):
+    label: str  # short name of the point, e.g. "LIFO order"
+    state: str  # correct | missing | misconception
+    course_says: str  # what the materials say, in one or two sentences
+    hint: str = ""  # a guiding question (required for missing/misconception)
+    student_quote: str = ""  # verbatim from the explanation; "" when missing
+    source_ref: _SourceRef
+
+
+class _Feedback(BaseModel):
+    points: list[_Point]
+
+
+class _LabelCheck(BaseModel):
+    index: int
+    state: str
+    reason: str = ""
+
+
+class _LabelChecks(BaseModel):
+    checks: list[_LabelCheck] = Field(default_factory=list)
+
+
+_OUTLINE_PROMPT = """{notice}
+
+List the main topics a student should be able to explain from the course
+materials below{focus}. At most {max_topics} topics, each a short name
+(2-5 words), distinct from the others.
+
+For every topic:
+- summary: one sentence stating what the materials say about it. Nothing
+  from outside the materials.
+- source_ref: the resource item id it comes from, with a SHORT VERBATIM
+  excerpt (copied exactly, at most 200 characters) where the materials
+  introduce it and that supports the summary.
+
+COURSE MATERIALS:
+{materials}
+"""
+
+_EVALUATE_PROMPT = """{notice}
+
+A student is explaining a topic in their own words to check their
+understanding. Compare the explanation with the course materials and
+return at most {max_points} points, most important first.
+
+TOPIC (as the student named it):
+{concept}
+
+STUDENT EXPLANATION:
+{explanation}
+
+Each point has a state:
+- "correct": the explanation states something the materials support.
+- "misconception": the explanation states something the materials
+  contradict.
+- "missing": an important idea the materials state about this topic that
+  the explanation leaves out.
+Do NOT make a point about anything the materials neither support nor
+contradict; leave such statements out entirely.
+
+For every point:
+- label: a short name for the idea (2-5 words).
+- course_says: what the materials say about it, in one or two sentences,
+  using only the materials.
+- hint: for "missing" and "misconception", one question that leads the
+  student toward the idea WITHOUT stating the answer. Empty for "correct".
+- student_quote: for "correct" and "misconception", the exact words from
+  the explanation the point is about (copied verbatim, a phrase or one
+  sentence). Empty for "missing".
+- source_ref: the resource item id with a SHORT VERBATIM excerpt (copied
+  exactly, at most 200 characters) that supports course_says.
+
+COURSE MATERIALS:
+{materials}
+"""
+
+_LABEL_PROMPT = """{notice}
+
+You are checking feedback on a student's explanation. For each numbered
+idea below, decide independently how the STUDENT EXPLANATION treats it,
+using the cited course excerpt as the truth:
+- "correct": the explanation states it consistently with the excerpt.
+- "misconception": the explanation states something the excerpt
+  contradicts.
+- "missing": the explanation does not state it at all.
+Return one check per idea, with its index, the state and a short reason.
+
+STUDENT EXPLANATION:
+{explanation}
+
+IDEAS:
+{ideas}
+"""
+
+
+# ── Request handling ─────────────────────────────────────────────────────────
+
+
+def _as_int(value) -> int | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _text_field(request: dict, key: str) -> str:
+    value = request.get(key)
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _mode(ctx: AgentContext) -> tuple[str, dict]:
+    request = ctx.request if isinstance(ctx.request, dict) else {}
+    mode = request.get("mode")
+    if mode not in ("outline", "evaluate"):
+        raise ValueError(
+            "rubber_duck_agent needs a request payload like "
+            '{"mode": "outline", "lecture": 5} or {"mode": "evaluate", '
+            '"concept": "stacks", "explanation": "..."}'
+        )
+    return mode, request
+
+
+# ── Material selection ───────────────────────────────────────────────────────
+
+
+def _topic_pattern(topic: str) -> re.Pattern | None:
+    """Whole-word, plural-tolerant pattern: "stacks" matches "stack"."""
+    words = re.sub(r"\s+", " ", topic.lower().strip())
+    words = re.sub(r"[^\w\s]", "", words).strip()
+    if not words:
+        return None
+    if len(words) > 3 and re.search(r"(s|x|z|ch|sh)es$", words):
+        words = words[:-2]
+    elif len(words) > 3 and words.endswith("s") and not words.endswith("ss"):
+        words = words[:-1]
+    body = r"\s+".join(re.escape(w) for w in words.split(" "))
+    return re.compile(rf"(?<!\w){body}(?:e?s)?(?!\w)")
+
+
+def _mentions(item: ResourceItemView, pattern: re.Pattern) -> bool:
+    return bool(pattern.search(f"{item.title or ''}\n{item.content}".lower()))
+
+
+def select_materials(
+    items: list[ResourceItemView], lecture: int | None, topic: str
+) -> list[ResourceItemView]:
+    """Materials for one lecture and/or one topic, using CURRENT metadata.
+
+    - lecture set: only items whose lecture_number matches. A topic then
+      narrows them if any mention it (otherwise the whole lecture stands,
+      since a topic picked from the outline may be phrased differently).
+    - topic only: only items that mention it as a whole word. None means
+      nothing is selected — the agent never checks a topic against
+      unrelated material.
+    """
+    selected = items
+    if lecture is not None:
+        selected = [
+            i for i in items if _as_int(i.meta.get("lecture_number")) == lecture
+        ]
+    pattern = _topic_pattern(topic) if topic else None
+    if pattern is not None:
+        mentioning = [i for i in selected if _mentions(i, pattern)]
+        if mentioning or lecture is None:
+            selected = mentioning
+    return selected
+
+
+def _rank(item: ResourceItemView) -> tuple:
+    """Slide order: lecture number, slides before notes/readings, then id."""
+    lecture = _as_int(item.meta.get("lecture_number"))
+    tag_rank = min((_TAG_RANK.get(t, 9) for t in item.tags), default=9)
+    return (lecture is None, lecture or 0, tag_rank, item.id)
+
+
+class _Materials(BaseModel):
+    block: str
+    shown: dict[int, str]  # item id → the exact text the model was shown
+    rank: dict[int, tuple]  # item id → _rank(item)
+    truncated_item_ids: list[int]
+    left_out_item_ids: list[int]
+
+
+def _materials_block(items: list[ResourceItemView]) -> _Materials:
+    """The prompt's materials, in slide order, sharing the budget fairly."""
+    ordered = sorted(items, key=_rank)
+    shown: dict[int, str] = {}
+    blocks, truncated, left_out, used = [], [], [], 0
+    share = (
+        max(MIN_ITEM_CHARS, min(ITEM_CHARS, TOTAL_CHARS // len(ordered)))
+        if ordered
+        else 0
+    )
+    for item in ordered:
+        text = item.content[:share]
+        if used + len(text) > TOTAL_CHARS:
+            left_out.append(item.id)
+            continue
+        used += len(text)
+        shown[item.id] = text
+        if len(text) < len(item.content):
+            truncated.append(item.id)
+        lecture = item.meta.get("lecture_number")
+        header = f"[resource item {item.id}" + (
+            f", lecture {lecture}]" if lecture is not None else "]"
+        )
+        blocks.append(
+            header
+            + "\n"
+            + wrap_untrusted(
+                f"title: {item.title or item.path}\n{text}",
+                source=item.path or item.locator,
+            )
+        )
+    return _Materials(
+        block="\n\n".join(blocks),
+        shown=shown,
+        rank={i.id: _rank(i) for i in ordered if i.id in shown},
+        truncated_item_ids=truncated,
+        left_out_item_ids=left_out,
+    )
+
+
+# ── Checks done in code ──────────────────────────────────────────────────────
+
+
+def _normalize(text: str) -> str:
+    return re.sub(r"\s+", " ", text).lower().strip()
+
+
+def _words(text: str) -> str:
+    """Lowercase words only: drops punctuation, quotes and spacing."""
+    return " ".join(re.findall(r"[a-z0-9]+", text.lower()))
+
+
+def excerpt_problem(ref: _SourceRef, shown: dict[int, str]) -> str | None:
+    text = shown.get(ref.resource_item_id)
+    if text is None:
+        return f"cites item {ref.resource_item_id}, which was not shown"
+    excerpt = ref.excerpt.strip()
+    if not excerpt:
+        return "empty excerpt"
+    if len(excerpt) > MAX_EXCERPT_CHARS:
+        return "excerpt too long"
+    if _normalize(excerpt) not in _normalize(text):
+        return f"excerpt not found verbatim in item {ref.resource_item_id}"
+    return None
+
+
+def quote_in_explanation(quote: str, explanation: str) -> bool:
+    """Lenient match: case, spacing and punctuation are ignored, and a quote
+    the model shortened with "..." matches when every piece is present, in
+    order."""
+    pieces = [_words(p) for p in re.split(r"\.{3}|…", quote)]
+    pieces = [p for p in pieces if p]
+    if not pieces:
+        return False
+    haystack = _words(explanation)
+    start = 0
+    for piece in pieces:
+        found = haystack.find(piece, start)
+        if found < 0:
+            return False
+        start = found + len(piece)
+    return True
+
+
+def point_problem(
+    p: _Point, explanation: str, shown: dict[int, str], seen: set[str]
+) -> str | None:
+    """Why a generated point is unusable, or None if it passes."""
+    state = p.state.strip().lower()
+    if state not in STATES:
+        return f"unknown state {p.state!r}"
+    if not p.label.strip() or not p.course_says.strip():
+        return "empty label or course_says"
+    if _normalize(p.label) in seen:
+        return "duplicate point"
+    if state in ("missing", "misconception") and not p.hint.strip():
+        return f"a {state} point needs a hint"
+    if state in ("correct", "misconception"):
+        if not quote_in_explanation(p.student_quote, explanation):
+            return "student_quote not found in the explanation"
+    problem = excerpt_problem(p.source_ref, shown)
+    if problem:
+        return problem
+    return None
+
+
+def _excerpt_position(ref: _SourceRef, materials: _Materials) -> tuple:
+    text = _normalize(materials.shown[ref.resource_item_id])
+    offset = text.find(_normalize(ref.excerpt))
+    return (*materials.rank[ref.resource_item_id], offset)
+
+
+# ── Outline mode ─────────────────────────────────────────────────────────────
+
+
+def _run_outline(ctx: AgentContext, request: dict) -> list[dict]:
+    lecture = _as_int(request.get("lecture"))
+    query = _text_field(request, "query")[:200]
+    notes = ctx.notes
+    notes.update({"mode": "outline", "lecture": lecture, "query": query})
+    if lecture is None and not query:
+        raise ValueError('outline mode needs "lecture" (a number) or "query"')
+
+    where = f"lecture {lecture}" if lecture is not None else f'"{query}"'
+    selected = select_materials(ctx.all_items(), lecture, query)
+    if not selected:
+        notes["resource_item_ids"] = []
+        notes["empty_message"] = (
+            f"No topics: no slides, notes or readings matched {where}. Check "
+            "the lecture numbers on your materials, or search for another topic."
+        )
+        return []
+
+    materials = _materials_block(selected)
+    notes["resource_item_ids"] = list(materials.shown)
+    notes["truncated_item_ids"] = materials.truncated_item_ids
+    notes["left_out_item_ids"] = materials.left_out_item_ids
+
+    focus = ""
+    if query:
+        focus = ", about this topic:\n" + wrap_untrusted(query, source="topic search")
+    outline: _Outline = ctx.llm.generate(
+        _OUTLINE_PROMPT.format(
+            notice=UNTRUSTED_NOTICE,
+            focus=focus,
+            max_topics=MAX_TOPICS,
+            materials=materials.block,
+        ),
+        response_schema=_Outline,
+    ).parsed
+
+    kept: list[tuple[tuple, dict]] = []
+    seen: set[str] = set()
+    for topic in outline.topics:
+        name, summary = topic.name.strip(), topic.summary.strip()
+        if not name or not summary or _normalize(name) in seen:
+            continue
+        if excerpt_problem(topic.source_ref, materials.shown):
+            continue
+        seen.add(_normalize(name))
+        payload = {
+            "label": name,
+            "detail": summary,
+            "source_refs": [topic.source_ref.model_dump()],
+        }
+        kept.append((_excerpt_position(topic.source_ref, materials), payload))
+        if len(kept) >= MAX_TOPICS:
+            break
+
+    kept.sort(key=lambda pair: pair[0])
+    notes["topics_generated"] = len(outline.topics)
+    notes["passed_agent_check"] = len(kept)
+    notes["empty_message"] = (
+        f"No topics: none of the topics found for {where} could be verified "
+        "against your materials. Try again, or pick another lecture."
+    )
+    return [payload for _, payload in kept]
+
+
+# ── Evaluate mode ────────────────────────────────────────────────────────────
+
+
+def _ideas_block(points: list[_Point]) -> str:
+    rows = [
+        f"{n}. {p.label.strip()}: {p.course_says.strip()}\n"
+        f"   course excerpt: {p.source_ref.excerpt.strip()}"
+        for n, p in enumerate(points)
+    ]
+    # generated from untrusted materials and the explanation
+    return wrap_untrusted("\n".join(rows), source="ideas to check")
+
+
+def _label_agreement(
+    ctx: AgentContext, points: list[_Point], explanation_block: str
+) -> list[bool]:
+    """Second, independent classification; True where it agrees."""
+    if not points:
+        return []
+    checks: _LabelChecks = ctx.llm.generate(
+        _LABEL_PROMPT.format(
+            notice=UNTRUSTED_NOTICE,
+            explanation=explanation_block,
+            ideas=_ideas_block(points),
+        ),
+        response_schema=_LabelChecks,
+    ).parsed
+    second = {c.index: c.state.strip().lower() for c in checks.checks}
+    return [second.get(n) == p.state.strip().lower() for n, p in enumerate(points)]
+
+
+def _to_feedback_payload(p: _Point) -> dict:
+    state = p.state.strip().lower()
+    payload = {
+        "label": p.label.strip(),
+        "detail": p.course_says.strip(),
+        "state": state,
+        "source_refs": [p.source_ref.model_dump()],
+    }
+    if state != "correct" and p.hint.strip():
+        payload["hint"] = p.hint.strip()
+    if state != "missing" and p.student_quote.strip():
+        payload["student_quote"] = p.student_quote.strip()
+    return payload
+
+
+def _run_evaluate(ctx: AgentContext, request: dict) -> list[dict]:
+    concept = _text_field(request, "concept")[:200]
+    explanation = _text_field(request, "explanation")
+    lecture = _as_int(request.get("lecture"))
+    if not concept or not explanation:
+        raise ValueError('evaluate mode needs non-empty "concept" and "explanation"')
+
+    notes = ctx.notes
+    notes.update({"mode": "evaluate", "concept": concept, "lecture": lecture})
+    if len(explanation) > MAX_EXPLANATION_CHARS:
+        explanation = explanation[:MAX_EXPLANATION_CHARS]
+        notes["explanation_truncated"] = True
+
+    selected = select_materials(ctx.all_items(), lecture, concept)
+    if not selected:
+        notes["resource_item_ids"] = []
+        notes["empty_message"] = (
+            f"Not covered in your materials: no slides, notes or readings "
+            f'mention "{concept}", so nothing in your explanation could be '
+            "checked. Add materials on this topic, or pick one from a lecture."
+        )
+        return []
+
+    materials = _materials_block(selected)
+    notes["resource_item_ids"] = list(materials.shown)
+    notes["truncated_item_ids"] = materials.truncated_item_ids
+    notes["left_out_item_ids"] = materials.left_out_item_ids
+
+    explanation_block = wrap_untrusted(explanation, source="student explanation")
+    feedback: _Feedback = ctx.llm.generate(
+        _EVALUATE_PROMPT.format(
+            notice=UNTRUSTED_NOTICE,
+            max_points=MAX_POINTS,
+            concept=wrap_untrusted(concept, source="student topic"),
+            explanation=explanation_block,
+            materials=materials.block,
+        ),
+        response_schema=_Feedback,
+    ).parsed
+
+    candidates: list[_Point] = []
+    rejected: dict[str, int] = {}
+    seen: set[str] = set()
+    for p in feedback.points[:MAX_POINTS]:
+        problem = point_problem(p, explanation, materials.shown, seen)
+        if problem:
+            rejected[problem] = rejected.get(problem, 0) + 1
+            continue
+        seen.add(_normalize(p.label))
+        candidates.append(p)
+
+    agrees = _label_agreement(ctx, candidates, explanation_block)
+    kept = [_to_feedback_payload(p) for p, ok in zip(candidates, agrees) if ok]
+    label_disagreements = len(candidates) - len(kept)
+
+    notes.update(
+        {
+            "points_generated": len(feedback.points),
+            "points_considered": min(len(feedback.points), MAX_POINTS),
+            "rejected_by_code": rejected,
+            "label_disagreements": label_disagreements,
+            "passed_agent_check": len(kept),
+        }
+    )
+    notes["empty_message"] = (
+        f'Nothing could be checked: none of the feedback on "{concept}" could '
+        "be verified against your materials. Try explaining it in more "
+        "detail, or pick a topic from a lecture."
+    )
+    return kept
+
+
+def run(ctx: AgentContext) -> list[dict]:
+    mode, request = _mode(ctx)
+    if mode == "outline":
+        return _run_outline(ctx, request)
+    return _run_evaluate(ctx, request)
