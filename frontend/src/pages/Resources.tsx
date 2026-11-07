@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, type Resource } from "../lib/api";
+import { Link } from "react-router-dom";
+import { api, type CredentialStatus, type Resource } from "../lib/api";
 import { ItemTree } from "../components/ItemTree";
 import { TagChips } from "../components/TagChips";
 
@@ -17,6 +18,10 @@ export function Resources() {
   const [form, setForm] = useState({ kind: "url", locator: "", title: "" });
   const [privateRepo, setPrivateRepo] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  // Whether a GitLab PAT is saved (never the token itself); null until known.
+  const [tokenStatus, setTokenStatus] = useState<CredentialStatus["status"] | null>(
+    null,
+  );
   const filePicker = useRef<HTMLInputElement>(null);
   const folderPicker = useRef<HTMLInputElement>(null);
 
@@ -30,6 +35,10 @@ export function Resources() {
 
   useEffect(() => {
     api.tags().then(setVocabulary).catch(() => {});
+    api
+      .credentialStatus()
+      .then((s) => setTokenStatus(s.status))
+      .catch(() => {});
     refresh();
     const timer = setInterval(refresh, 5000);
     return () => clearInterval(timer);
@@ -177,14 +186,28 @@ export function Resources() {
             Private repo (fetched with your GitLab PAT via SecretStore)
           </label>
         )}
-        {form.kind === "repo" && privateRepo && (
-          <p className="mt-2 text-xs text-amber-700 dark:text-amber-300">
-            Private repos need a GitLab PAT via SecretStore — implementing
-            secure credential storage is part of the assignment. Until then,
-            private-repo ingestion reports an error (public repos work now:
-            uncheck the box).
+        {form.kind === "repo" && privateRepo && tokenStatus === "configured" && (
+          <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">
+            Fetched with your saved GitLab token (
+            <Link to="/settings" className="underline">
+              replace it in Settings
+            </Link>
+            ).
           </p>
         )}
+        {form.kind === "repo" &&
+          privateRepo &&
+          (tokenStatus === "missing" || tokenStatus === "unusable") && (
+            <p className="mt-2 text-xs text-amber-700 dark:text-amber-300">
+              {tokenStatus === "missing"
+                ? "No GitLab token is saved yet, so this repo will fail to ingest. "
+                : "The saved GitLab token can't be used and must be entered again. "}
+              <Link to="/settings" className="underline">
+                Add your token in Settings
+              </Link>
+              , or uncheck the box if the repo is public.
+            </p>
+          )}
         {error && <p className="mt-2 text-xs text-red-600 dark:text-red-400">{error}</p>}
       </section>
 

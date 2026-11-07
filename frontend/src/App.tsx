@@ -3,6 +3,7 @@ import { useState } from "react";
 import { NavLink, Route, Routes } from "react-router-dom";
 import { Dashboard } from "./pages/Dashboard";
 import { Resources } from "./pages/Resources";
+import { Settings } from "./pages/Settings";
 
 const navClass = ({ isActive }: { isActive: boolean }) =>
   `rounded-md px-3 py-1.5 text-sm ${
@@ -51,7 +52,10 @@ export default function App() {
           </NavLink>
           {/* Student-built pages (Quiz, Assignment Tracker, your own
               agent's surface) register their routes here. */}
-          <span className="ml-auto">
+          <span className="ml-auto flex items-center gap-2">
+            <NavLink to="/settings" className={navClass}>
+              Settings
+            </NavLink>
             <ThemeToggle />
           </span>
         </nav>
@@ -60,6 +64,7 @@ export default function App() {
         <Routes>
           <Route path="/" element={<Dashboard />} />
           <Route path="/resources" element={<Resources />} />
+          <Route path="/settings" element={<Settings />} />
         </Routes>
       </main>
     </div>

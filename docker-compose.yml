@@ -1,3 +1,11 @@
+# Host port publishing: every published port binds to 127.0.0.1 by default,
+# so the API, the dev server's /api proxy, the mock LLM's control endpoints
+# and MySQL are reachable only from this machine, never from the local
+# network. Containers still talk to each other over copilot_network (by
+# service name), which port publishing doesn't affect. Set
+# COPILOT_BIND_ADDRESS in .env only if you deliberately need another
+# interface (e.g. 0.0.0.0 inside a VM you reach from its host) — that
+# exposes an API with no authentication.
 services:
   backend:
     build:
@@ -8,7 +16,7 @@ services:
     # additionally covers hard crashes.
     restart: unless-stopped
     ports:
-      - "8000:8000"
+      - "${COPILOT_BIND_ADDRESS:-127.0.0.1}:8000:8000"
     env_file:
       - .env
     environment:
@@ -22,6 +30,9 @@ services:
       - ./sample_resources:/data/sample_resources:ro
       # File-picker uploads land here; shared so the worker can ingest them.
       - uploads:/data/uploads
+      # SecretStore's encryption key (generated on first use), shared with
+      # the worker and kept apart from the database volume and the repo.
+      - secrets:/data/secrets
       # Your Google sign-in (ADC), read-only, where the SDK looks for it.
       # Until GCLOUD_CONFIG_DIR is set in .env, an empty folder stands in.
       - ${GCLOUD_CONFIG_DIR:-./.gcloud-not-set-up}:/root/.config/gcloud:ro
@@ -32,6 +43,9 @@ services:
         condition: service_healthy
     networks:
       - copilot_network
+    # 0.0.0.0 here is inside the container: Docker's port forwarding and the
+    # other containers reach it on the container's network interface. What
+    # the host exposes is decided by `ports:` above.
     command: uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 
   # RQ worker — executes agent runs and resource-ingestion jobs enqueued by
@@ -50,6 +64,8 @@ services:
       - repo_clones:/data/repos
       - ./sample_resources:/data/sample_resources:ro
       - uploads:/data/uploads
+      # Same SecretStore key as the backend, so it can decrypt the PAT.
+      - secrets:/data/secrets
       # Your Google sign-in (ADC), read-only, where the SDK looks for it.
       # Until GCLOUD_CONFIG_DIR is set in .env, an empty folder stands in.
       - ${GCLOUD_CONFIG_DIR:-./.gcloud-not-set-up}:/root/.config/gcloud:ro
@@ -65,8 +81,10 @@ services:
   frontend:
     image: node:20-slim
     working_dir: /app
+    # The dev server proxies /api to the backend, so this port is a second
+    # way into the API — it gets the same loopback-only binding.
     ports:
-      - "5173:5173"
+      - "${COPILOT_BIND_ADDRESS:-127.0.0.1}:5173:5173"
     environment:
       - BACKEND_ORIGIN=http://backend:8000
     volumes:
@@ -84,15 +102,18 @@ services:
       context: ./mock_llm
       dockerfile: Dockerfile
     profiles: ["mock"]
+    # /control/* can script the model and lists every prompt it received.
     ports:
-      - "9000:9000"
+      - "${COPILOT_BIND_ADDRESS:-127.0.0.1}:9000:9000"
     networks:
       - copilot_network
 
   mysql:
     image: mysql:8.0
+    # Published only for host-side DB tools; the app reaches mysql:3306 over
+    # copilot_network.
     ports:
-      - "3306:3306"
+      - "${COPILOT_BIND_ADDRESS:-127.0.0.1}:3306:3306"
     environment:
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
       MYSQL_DATABASE: copilot
@@ -128,6 +149,7 @@ volumes:
   mysql_data:
   repo_clones:
   uploads:
+  secrets:
 
 networks:
   copilot_network:

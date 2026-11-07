@@ -6,6 +6,7 @@ response schema each call declares. The RQ queue is replaced by a recorder;
 tests that need a job's effect call the orchestrator directly.
 """
 
+import base64
 import json
 import os
 import sys
@@ -14,6 +15,11 @@ from pathlib import Path
 os.environ["APP_ENV"] = "test"
 os.environ.setdefault("DATABASE_URL", "sqlite://")
 os.environ.setdefault("GOOGLE_CLOUD_PROJECT", "test-project-not-used")
+# SecretStore key for this test run: random per run (no key in the repo), so
+# no test ever reads or writes the real key file under /data/secrets.
+os.environ.setdefault(
+    "SECRET_STORE_KEY", base64.urlsafe_b64encode(os.urandom(32)).decode()
+)
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent / "backend"
 sys.path.insert(0, str(BACKEND_DIR))
