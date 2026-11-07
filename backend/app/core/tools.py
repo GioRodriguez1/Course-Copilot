@@ -15,10 +15,11 @@ asking for them.
 ===============================================================================
 """
 
+import os
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 # Caps keep one tool result from flooding the model's context (and the bill).
 MAX_LISTED_FILES = 200
@@ -68,10 +69,56 @@ def resolve_inside(root: Path, relative: str) -> Path:
 
     An empty string means `root` itself.
     """
-    raise NotImplementedError(
-        "resolve_inside is required student work (T4): confine every tool "
-        "path to the repo root."
-    )
+    if relative is None:
+        relative = ""
+    if not isinstance(relative, str):
+        raise ToolRefused("path must be a string")
+    shown = _show(relative)
+    if "\x00" in relative:
+        raise ToolRefused(f"path contains a NUL byte: {shown}")
+
+    # Absolute in POSIX terms ("/etc/passwd", "//x") or in Windows terms
+    # ("\\x", "C:\\x", "C:x") — none of them are relative to the repo.
+    if PurePosixPath(relative).is_absolute() or PureWindowsPath(relative).anchor:
+        raise ToolRefused(f"absolute paths are not allowed: {shown}")
+
+    # Refuse `.git` anywhere in what was asked for, even if `..` would
+    # step back out of it (".git/../README.md"). Splitting the Windows way
+    # treats both "/" and "\\" as separators; comparing case-insensitively
+    # covers case-insensitive file systems where ".GIT" is the same folder.
+    if any(_is_git(part) for part in PureWindowsPath(relative).parts):
+        raise ToolRefused(f"the repository's .git directory is off limits: {shown}")
+
+    root_resolved = Path(root).resolve()
+    try:
+        target = (root_resolved / relative).resolve()
+    except (OSError, RuntimeError, ValueError):
+        # e.g. a symlink loop
+        raise ToolRefused(f"path could not be resolved: {shown}") from None
+
+    if not target.is_relative_to(root_resolved):
+        if os.path.normpath(relative).split(os.sep)[0] == os.pardir:
+            raise ToolRefused(f"path climbs out of the repository: {shown}")
+        raise ToolRefused(
+            f"path leads outside the repository through a symlink: {shown}"
+        )
+
+    # A symlink inside the repo can also point into .git.
+    if any(_is_git(part) for part in target.relative_to(root_resolved).parts):
+        raise ToolRefused(f"the repository's .git directory is off limits: {shown}")
+
+    return target
+
+
+def _is_git(part: str) -> bool:
+    return part.lower() == ".git"
+
+
+def _show(relative: str, limit: int = 200) -> str:
+    """The requested path as it goes back to the model: quoted and bounded."""
+    if len(relative) > limit:
+        relative = relative[:limit] + "…"
+    return repr(relative)
 
 
 def _list_files(root: Path, args: dict) -> dict:
@@ -122,7 +169,9 @@ KNOWN_TOOLS = set(REPO_TOOL_NAMES)
 
 def repo_tools(root: Path) -> list[ToolSpec]:
     """The three read-only tools over one local repo or notes directory."""
-    root = Path(root)
+    # Resolved once, so it matches the resolved paths resolve_inside returns
+    # (the handlers call `.relative_to(root)` on them).
+    root = Path(root).resolve()
     return [
         ToolSpec(
             name="list_files",
