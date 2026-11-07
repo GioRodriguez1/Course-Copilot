@@ -21,6 +21,9 @@ a resource built to break out of the markers.
 ===============================================================================
 """
 
+import html
+import re
+
 OPEN_TAG = "<untrusted_content"
 CLOSE_TAG = "</untrusted_content>"
 
@@ -49,7 +52,37 @@ def wrap_untrusted(content: str, source: str) -> str:
     - the rest of `content` is kept readable (don't drop or reorder text);
     - `source` can't break the opening marker (escape quotes and `>`).
     """
-    raise NotImplementedError(
-        "wrap_untrusted is required student work (T4): mark resource text as "
-        "data, in a way the resource itself can't break out of."
-    )
+    content = "" if content is None else str(content)
+    source = "" if source is None else str(source)
+    body = neutralize_markers(content)
+    # html.escape turns & < > " ' into entities, so `source` can neither end
+    # the attribute, nor the tag, nor spell a marker of its own. Control
+    # characters (newlines included) become spaces to keep the marker on one
+    # line.
+    src = _CONTROL_CHARS.sub(" ", html.escape(source, quote=True))
+    return f'{OPEN_TAG} source="{src}">\n{body}\n{CLOSE_TAG}'
+
+
+# Characters a forged marker may hide behind: whitespace and the invisible
+# zero-width / word-joiner / BOM characters that a model reads straight past.
+_FILL = r"[\s​-‍⁠﻿]*"
+# A forged marker: a "<" (or a full-width / small look-alike), an optional
+# "/", then "untrusted" and "content" joined by "_", "-", spaces or nothing —
+# in any letter case. The closing ">" is not required: "</untrusted_content"
+# at the very end of the text would otherwise meet the real ">" we add.
+_FORGED_MARKER = re.compile(
+    rf"[<＜﹤]{_FILL}/?{_FILL}untrusted[\s_\-​-‍⁠﻿]*content",
+    re.IGNORECASE,
+)
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f  ]")
+
+
+def neutralize_markers(text: str) -> str:
+    """Defuse every marker look-alike in `text` by escaping its leading "<".
+
+    Only the "<" is replaced (with "&lt;"), so no text is dropped or
+    reordered and no new marker can form from the pieces around a removed
+    one (as it could if markers were simply deleted:
+    "</untrusted_</untrusted_content>content>").
+    """
+    return _FORGED_MARKER.sub(lambda m: "&lt;" + m.group(0)[1:], text)
