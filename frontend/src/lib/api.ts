@@ -107,6 +107,35 @@ export interface ResourceItemFull {
   content: string;
 }
 
+// Whether a credential is stored — the API never returns the credential.
+export interface CredentialStatus {
+  credential_ref: string;
+  status: "missing" | "configured" | "unusable";
+  updated_at: string | null;
+  message: string;
+}
+
+// Same message format as before; also carries the status and FastAPI's
+// `detail` string (when there is one) for UIs that show it directly.
+export class ApiError extends Error {
+  detail?: string;
+
+  constructor(
+    public status: number,
+    statusText: string,
+    body: string,
+  ) {
+    super(`${status} ${statusText}: ${body}`);
+    this.name = "ApiError";
+    try {
+      const parsed = JSON.parse(body) as { detail?: unknown };
+      if (typeof parsed.detail === "string") this.detail = parsed.detail;
+    } catch {
+      // not JSON — leave detail unset
+    }
+  }
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, {
     headers: { "Content-Type": "application/json" },
@@ -114,7 +143,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   });
   if (!response.ok) {
     const body = await response.text();
-    throw new Error(`${response.status} ${response.statusText}: ${body}`);
+    throw new ApiError(response.status, response.statusText, body);
   }
   if (response.status === 204) return undefined as T;
   return response.json() as Promise<T>;
@@ -169,4 +198,13 @@ export const api = {
       body: JSON.stringify({ payload: payload ?? null, force }),
     }),
   costs: () => request<CostSummary>("/api/costs/summary"),
+  // The GitLab PAT is write-only: it can be saved or replaced, and its
+  // status checked, but never read back.
+  credentialStatus: (ref = "gitlab-pat") =>
+    request<CredentialStatus>(`/api/credentials/${ref}`),
+  saveCredential: (token: string, ref = "gitlab-pat") =>
+    request<CredentialStatus>(`/api/credentials/${ref}`, {
+      method: "PUT",
+      body: JSON.stringify({ token }),
+    }),
 };
