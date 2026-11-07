@@ -71,6 +71,12 @@ class Settings(BaseSettings):
     llm_model_verification: str = ""
 
     repo_clone_dir: str = "/data/repos"
+    # SecretStore encryption key (app/core/secret_store.py). Optional: when
+    # blank, a random key is generated on first use in secret_store_key_file,
+    # which lives in the `secrets` volume shared by backend and worker —
+    # never in the database or the repo.
+    secret_store_key: str = ""
+    secret_store_key_file: str = "/data/secrets/secret_store.key"
     # Where files picked in the browser land (a shared backend/worker volume).
     upload_dir: str = "/data/uploads"
     cors_origins: str = "http://localhost:5173"
