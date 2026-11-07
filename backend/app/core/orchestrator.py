@@ -1,17 +1,14 @@
 """The generic orchestrator (spec §7) — the harness's execution engine.
 
-Shipped working and proven against the two starter agents (Deadline, Concept
-Coverage), which are deliberately leaf nodes: multi-tag resolution,
-triggering, verification, caching/staleness, and assembly all work end to
-end. What the starter does NOT implement — clearly marked below — is
-everything to do with `optional_upstream_agents`:
+Multi-tag resolution, triggering, verification, caching/staleness, and
+assembly work end to end. Agents may declare `optional_upstream_agents`:
+before an agent runs, its transitive upstreams are ordered topologically
+(cycles are rejected with DependencyCycleError), any missing or stale
+upstream is executed first, and the agent receives its direct upstreams'
+verified output. Upstreams that aren't installed resolve to no output.
 
-  * resolving upstream agent outputs (running a stale/missing upstream first)
-  * topological ordering and dependency-cycle rejection
-  * the `on_upstream_update` trigger path (re-running dependents when an
-    upstream's output changes)
-
-Building those is required student work; staff-authored mystery agents with
+Still marked STUDENT WORK below: the `on_upstream_update` trigger path
+(re-running dependents when an upstream's output changes). Staff-authored mystery agents with
 real dependencies are dropped into `app/agents/` at grading time and must
 work with ZERO changes required of them — only your harness generalizes.
 """
@@ -132,51 +129,158 @@ def latest_output_run(db: Session, agent_id: str) -> AgentRun | None:
 
 
 def is_stale(db: Session, agent_id: str) -> bool:
-    """True when the latest materialized output no longer matches current inputs."""
+    """True when the latest materialized output no longer matches current inputs.
+
+    Inputs include the upstream runs currently on offer, so a dependent goes
+    stale as soon as one of its upstreams produces new output.
+    """
     registry = get_registry()
     manifest = registry.get(agent_id).manifest
     last = _latest_materialized_run(db, agent_id)
     if last is None:
         return True
     resolved = resolve_resources(db, manifest)
-    return compute_fingerprint(manifest, resolved, {}, last.request_payload) != (
-        last.input_fingerprint
-    )
+    upstream_ids = current_upstream_run_ids(db, manifest)
+    return compute_fingerprint(
+        manifest, resolved, upstream_ids, last.request_payload
+    ) != (last.input_fingerprint)
 
 
-# ── Upstream dependencies — STUDENT WORK ─────────────────────────────────────
+# ── Upstream dependencies ────────────────────────────────────────────────────
+
+
+class DependencyCycleError(ValueError):
+    """The agent dependency graph contains a cycle; no valid run order exists."""
+
+    def __init__(self, cycle: list[str]) -> None:
+        self.cycle = cycle
+        super().__init__(
+            "dependency cycle detected among agents: "
+            + " -> ".join(cycle)
+            + " (each agent's optional_upstream_agents must form a DAG)"
+        )
+
+
+def _installed_upstreams(manifest: AgentManifest) -> list[str]:
+    """Declared upstreams that exist in this installation, de-duplicated.
+
+    "Optional" means an upstream that isn't installed is silently skipped.
+    """
+    registry = get_registry()
+    installed = {a.manifest.agent_id for a in registry.all()}
+    seen: list[str] = []
+    for upstream_id in manifest.optional_upstream_agents:
+        if upstream_id in installed and upstream_id not in seen:
+            seen.append(upstream_id)
+    return seen
+
+
+def upstream_execution_order(manifest: AgentManifest) -> list[str]:
+    """Transitive upstreams of `manifest`'s agent, dependencies first (topological order).
+
+    The agent itself is not included. Raises DependencyCycleError if any
+    cycle is reachable from the agent (including a self-dependency).
+    Iterative DFS, so arbitrarily deep chains can't hit the recursion limit.
+    """
+    registry = get_registry()
+    agent_id = manifest.agent_id
+    order: list[str] = []
+    done: set[str] = set()
+    on_path: list[str] = []  # current DFS path, for reporting the cycle
+    on_path_set: set[str] = set()
+
+    # stack of (agent_id, iterator over its installed upstreams)
+    stack = [(agent_id, iter(_installed_upstreams(manifest)))]
+    on_path.append(agent_id)
+    on_path_set.add(agent_id)
+    while stack:
+        node, children = stack[-1]
+        child = next(children, None)
+        if child is None:
+            stack.pop()
+            on_path.pop()
+            on_path_set.discard(node)
+            done.add(node)
+            if node != agent_id:
+                order.append(node)
+            continue
+        if child in on_path_set:
+            cycle = on_path[on_path.index(child) :] + [child]
+            raise DependencyCycleError(cycle)
+        if child in done:
+            continue
+        stack.append((child, iter(_installed_upstreams(registry.get(child).manifest))))
+        on_path.append(child)
+        on_path_set.add(child)
+    return order
+
+
+def current_upstream_run_ids(db: Session, manifest: AgentManifest) -> dict[str, int]:
+    """{upstream_id: id of the run whose output it currently offers}.
+
+    Upstreams that are not installed or have no output yet are omitted.
+    Cache hits resolve to the materialized run they reused, so serving an
+    upstream from cache does not invalidate its dependents.
+    """
+    ids: dict[str, int] = {}
+    for upstream_id in _installed_upstreams(manifest):
+        run = latest_output_run(db, upstream_id)
+        if run is not None:
+            ids[upstream_id] = run.id
+    return ids
+
+
+def _verified_payloads(run: AgentRun) -> list[dict]:
+    return [i.payload for i in run.items if i.verification_status == "verified"]
 
 
 def resolve_upstream_outputs(
-    db: Session, manifest: AgentManifest
+    db: Session, manifest: AgentManifest, llm: LlmClient | None = None
 ) -> tuple[dict[str, list[dict]], dict[str, int]]:
     """Resolve the outputs this agent's `optional_upstream_agents` provide.
 
-    ========================= STUDENT WORK (§7) =========================
-    The starter only handles agents with no upstream dependencies (both
-    shipped agents are leaf nodes). Your harness must extend this to:
-
-    - look up each upstream agent's latest verified output;
-    - if it is missing or stale (see `is_stale`), execute the upstream
-      FIRST — in topological order across the whole dependency graph;
-    - detect and reject dependency cycles with a clear error (graded);
-    - return ({agent_id: [verified payloads]}, {agent_id: run_id}) so the
-      downstream agent gets the data and the fingerprint captures which
-      upstream runs it consumed.
-
-    "Optional" means a declared upstream that doesn't exist in this
-    installation resolves to no output — it must not be an error.
-    =====================================================================
+    1. Compute a topological order over the agent's transitive upstreams
+       (rejecting cycles with DependencyCycleError before anything runs).
+    2. Walk that order; any upstream whose output is missing or stale is
+       executed first, inline, so each one sees fresh output from its own
+       upstreams. Without an `llm` nothing is executed and existing output
+       is used as-is.
+    3. Return ({agent_id: [verified payloads]}, {agent_id: run_id}) for the
+       agent's DIRECT, installed upstreams. An upstream that isn't
+       installed, or that has no output even after trying to run it,
+       resolves to no output — never an error.
     """
-    if manifest.optional_upstream_agents:
-        raise NotImplementedError(
-            f"Agent {manifest.agent_id!r} declares upstream dependencies "
-            f"{manifest.optional_upstream_agents}, but upstream resolution "
-            "(dependency ordering, staleness, cycle rejection) is required "
-            "student work — see resolve_upstream_outputs in "
-            "app/core/orchestrator.py and docs/harness.md."
-        )
-    return {}, {}
+    order = upstream_execution_order(manifest)
+
+    if llm is not None:
+        for upstream_id in order:
+            if not is_stale(db, upstream_id):
+                continue
+            previous = _latest_materialized_run(db, upstream_id)
+            upstream_run = AgentRun(
+                agent_id=upstream_id,
+                status="queued",
+                trigger="upstream_dependency",
+                request_payload=previous.request_payload if previous else None,
+            )
+            db.add(upstream_run)
+            db.commit()
+            result = execute_run(db, llm, upstream_run.id)
+            if result.status != "succeeded":
+                # Optional dependency: fall back to whatever output it had
+                # before (possibly none) rather than failing the dependent.
+                logger.warning(
+                    "Upstream %r failed while preparing %r: %s",
+                    upstream_id,
+                    manifest.agent_id,
+                    result.error,
+                )
+
+    outputs: dict[str, list[dict]] = {}
+    run_ids = current_upstream_run_ids(db, manifest)
+    for upstream_id, run_id in run_ids.items():
+        outputs[upstream_id] = _verified_payloads(db.get(AgentRun, run_id))
+    return outputs, run_ids
 
 
 def propagate_upstream_update(db: Session, agent_id: str) -> None:
@@ -299,7 +403,7 @@ def execute_run(db: Session, llm: LlmClient, run_id: int) -> AgentRun:
 
     try:
         resolved = resolve_resources(db, manifest)
-        upstream_outputs, upstream_run_ids = resolve_upstream_outputs(db, manifest)
+        upstream_outputs, upstream_run_ids = resolve_upstream_outputs(db, manifest, llm)
         run.input_fingerprint = compute_fingerprint(
             manifest, resolved, upstream_run_ids, run.request_payload
         )
