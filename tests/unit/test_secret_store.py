@@ -1,6 +1,10 @@
-"""The SecretStore ships as a stub; the repo path must surface that cleanly."""
+"""SecretStore round-trips through its interface, and the repo path surfaces
+credential problems cleanly.
 
-import pytest
+The first two tests replace the starter's stub checks (which asserted
+NotImplementedError) with the same checks against the real implementation.
+Encryption details are covered in test_secret_store_crypto.py.
+"""
 
 from app.core.ingestion.service import ingest_resource
 from app.core.secret_store import SecretStore
@@ -8,15 +12,15 @@ from app.models import Resource
 from tests.conftest import FakeLlm
 
 
-def test_secret_store_is_student_work(db):
+def test_secret_store_round_trips_through_its_interface(db):
     store = SecretStore(db)
-    with pytest.raises(NotImplementedError, match="student work"):
-        store.save("gitlab-pat", "glpat-example")
-    with pytest.raises(NotImplementedError, match="student work"):
-        store.get("gitlab-pat")
+    store.save("gitlab-pat", "glpat-example")
+    assert store.get("gitlab-pat") == "glpat-example"
+    # A fresh store (another request, or the worker) reads the same token.
+    assert SecretStore(db).get("gitlab-pat") == "glpat-example"
 
 
-def test_private_repo_ingestion_reports_stub_error_instead_of_crashing(db):
+def test_private_repo_ingestion_without_a_token_reports_an_actionable_error(db):
     resource = Resource(
         kind="repo",
         locator="https://git.doit.wisc.edu/example/team-repo.git",
@@ -28,7 +32,8 @@ def test_private_repo_ingestion_reports_stub_error_instead_of_crashing(db):
 
     result = ingest_resource(db, FakeLlm({}), resource.id)
     assert result.ingest_status == "error"
-    assert "student work" in result.ingest_error
+    assert "No GitLab personal access token is stored" in result.ingest_error
+    assert "settings" in result.ingest_error
 
 
 def test_public_repo_clones_anonymously_without_secret_store(db, monkeypatch, tmp_path):

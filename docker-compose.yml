@@ -22,6 +22,9 @@ services:
       - ./sample_resources:/data/sample_resources:ro
       # File-picker uploads land here; shared so the worker can ingest them.
       - uploads:/data/uploads
+      # SecretStore's encryption key (generated on first use), shared with
+      # the worker and kept apart from the database volume and the repo.
+      - secrets:/data/secrets
       # Your Google sign-in (ADC), read-only, where the SDK looks for it.
       # Until GCLOUD_CONFIG_DIR is set in .env, an empty folder stands in.
       - ${GCLOUD_CONFIG_DIR:-./.gcloud-not-set-up}:/root/.config/gcloud:ro
@@ -50,6 +53,8 @@ services:
       - repo_clones:/data/repos
       - ./sample_resources:/data/sample_resources:ro
       - uploads:/data/uploads
+      # Same SecretStore key as the backend, so it can decrypt the PAT.
+      - secrets:/data/secrets
       # Your Google sign-in (ADC), read-only, where the SDK looks for it.
       # Until GCLOUD_CONFIG_DIR is set in .env, an empty folder stands in.
       - ${GCLOUD_CONFIG_DIR:-./.gcloud-not-set-up}:/root/.config/gcloud:ro
@@ -128,6 +133,7 @@ volumes:
   mysql_data:
   repo_clones:
   uploads:
+  secrets:
 
 networks:
   copilot_network:
