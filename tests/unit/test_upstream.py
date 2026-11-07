@@ -1,4 +1,4 @@
-"""Upstream dependencies: topological order, cycle rejection, optional upstreams.
+"""Upstream dependencies: ordering, cycles, optionality, staleness, propagation.
 
 Test agents are plugged straight into the (fresh) registry so the shipped
 agents stay untouched. They make no generation calls; the only LLM traffic
@@ -40,12 +40,14 @@ def plug(registry):
         calls: list[str] = []
         seen: dict[str, dict] = {}
 
-        def __call__(self, agent_id, upstreams=(), trigger="on_demand"):
+        def __call__(
+            self, agent_id, upstreams=(), trigger="on_demand", tags=("reading",)
+        ):
             manifest = AgentManifest(
                 agent_id=agent_id,
                 display_name=agent_id,
                 description=f"test agent {agent_id}",
-                required_resource_tags=["reading"],
+                required_resource_tags=list(tags),
                 optional_upstream_agents=list(upstreams),
                 output_archetype="text_block",
                 trigger=trigger,
@@ -64,7 +66,7 @@ def plug(registry):
                         "heading": f"{agent_id} output",
                         "body": f"{agent_id} saw upstreams {sorted(ctx.upstream)}",
                         "source_refs": [
-                            {"resource_item_id": item.id, "excerpt": READING_TEXT}
+                            {"resource_item_id": item.id, "excerpt": item.content}
                         ],
                     }
                 ]
@@ -267,3 +269,195 @@ def test_new_upstream_output_makes_dependent_stale(db, plug, reading):
 
     _run(db, "a", llm)  # a produces new output
     assert orchestrator.is_stale(db, "b") is True
+
+
+def test_unrerun_resource_change_makes_whole_chain_stale(db, plug, reading):
+    from app.core.ingestion.extract import content_hash
+
+    plug("a")
+    plug("b", upstreams=["a"])
+    plug("c", upstreams=["b"])
+    _run(db, "c", FakeLlm(JUDGE_OK))
+    assert not any(orchestrator.is_stale(db, x) for x in ("a", "b", "c"))
+
+    # a's input changes but a has NOT re-run: its run id is unchanged, yet
+    # b and c (two hops down) are already out of date.
+    item = reading.items[0]
+    item.content_text = READING_TEXT + " Also covers cycles."
+    item.content_hash = content_hash(item.content_text)
+    db.commit()
+    assert orchestrator.is_stale(db, "a") is True
+    assert orchestrator.is_stale(db, "b") is True
+    assert orchestrator.is_stale(db, "c") is True
+
+
+# ── Caching through the chain ────────────────────────────────────────────────
+
+
+def test_dependent_is_served_from_cache_when_nothing_changed(
+    db, plug, reading, enqueued
+):
+    plug("a")
+    plug("b", upstreams=["a"])
+    llm = FakeLlm(JUDGE_OK)
+    first = _run(db, "b", llm)
+    calls_before = len(llm.calls)
+
+    hit = orchestrator.request_run(db, "b", trigger="on_demand")
+
+    assert hit.from_cache is True
+    assert hit.reused_run_id == first.id
+    assert len(llm.calls) == calls_before
+    assert enqueued == []
+
+
+def test_new_upstream_output_misses_the_cache(db, plug, reading, enqueued):
+    plug("a")
+    plug("b", upstreams=["a"])
+    llm = FakeLlm(JUDGE_OK)
+    _run(db, "b", llm)
+    _run(db, "a", llm)  # a produces new output
+
+    miss = orchestrator.request_run(db, "b", trigger="on_demand")
+    assert miss.from_cache is False
+    assert miss.status == "queued"
+
+
+def test_stale_grand_upstream_misses_the_cache(db, plug, reading, enqueued):
+    from app.core.ingestion.extract import content_hash
+    from app.core.registry import get_registry
+
+    slides = make_resource(
+        db,
+        locator="https://example.edu/slides.pdf",
+        items=[{"title": "Slides", "content": "Lecture 5: DAGs", "tags": ["slides"]}],
+    )
+    plug("a", tags=["slides"])
+    plug("b", upstreams=["a"])
+    plug("c", upstreams=["b"])
+    _run(db, "c", FakeLlm(JUDGE_OK))
+
+    # Only a's input changes, and a hasn't re-run: c's own fingerprint (its
+    # reading item + b's run id) is unchanged, so only the chain check can
+    # tell that c's cached output is out of date.
+    item = slides.items[0]
+    item.content_text = "Lecture 5: DAGs and topological sort"
+    item.content_hash = content_hash(item.content_text)
+    db.commit()
+
+    c = get_registry().get("c").manifest
+    assert orchestrator._own_inputs_changed(db, c) is False
+    assert orchestrator.is_stale(db, "c") is True
+    assert orchestrator.request_run(db, "c", trigger="on_demand").from_cache is False
+
+
+# ── on_upstream_update propagation ───────────────────────────────────────────
+
+
+def _queued(db, agent_id):
+    return db.query(AgentRun).filter_by(agent_id=agent_id, status="queued").all()
+
+
+def test_new_output_requeues_on_upstream_update_dependents(db, plug, reading, enqueued):
+    plug("a")
+    plug("b", upstreams=["a"], trigger="on_upstream_update")
+    plug("other", upstreams=["a"])  # on_demand: must not be re-run
+
+    _run(db, "a", FakeLlm(JUDGE_OK))
+
+    [queued] = _queued(db, "b")
+    assert queued.trigger == "upstream_update"
+    assert _queued(db, "other") == []
+    assert [(q, f, args) for q, f, args in enqueued] == [
+        ("agents", "run_agent_job", (queued.id,))
+    ]
+
+
+def test_propagation_flows_down_a_chain(db, plug, reading, enqueued):
+    plug("a")
+    plug("b", upstreams=["a"], trigger="on_upstream_update")
+    plug("c", upstreams=["b"], trigger="on_upstream_update")
+    llm = FakeLlm(JUDGE_OK)
+
+    _run(db, "a", llm)
+    [b_run] = _queued(db, "b")
+    assert _queued(db, "c") == []  # one hop at a time
+
+    # the worker picks up b's run; its success re-requests c
+    orchestrator.execute_run(db, llm, b_run.id)
+    assert db.get(AgentRun, b_run.id).status == "succeeded"
+    [c_run] = _queued(db, "c")
+    orchestrator.execute_run(db, llm, c_run.id)
+
+    assert plug.calls == ["a", "b", "c"]
+    assert plug.seen["c"]["b"][0]["heading"] == "b output"
+
+
+def test_inline_upstream_runs_do_not_enqueue_duplicates(db, plug, reading, enqueued):
+    # c pulls a and b fresh itself; propagation from those inline runs must
+    # not ALSO queue b (it was just refreshed) — that would be a wasted run.
+    plug("a")
+    plug("b", upstreams=["a"], trigger="on_upstream_update")
+    plug("c", upstreams=["b"])
+
+    run = _run(db, "c", FakeLlm(JUDGE_OK))
+
+    assert run.status == "succeeded", run.error
+    assert plug.calls == ["a", "b", "c"]
+    assert enqueued == []
+
+
+def test_already_queued_dependent_is_not_queued_twice(db, plug, reading, enqueued):
+    plug("a")
+    plug("b", upstreams=["a"], trigger="on_upstream_update")
+    llm = FakeLlm(JUDGE_OK)
+
+    _run(db, "a", llm)
+    _run(db, "a", llm)
+
+    assert len(_queued(db, "b")) == 1
+    assert len(enqueued) == 1
+
+
+def test_cache_hit_does_not_propagate(db, plug, reading, enqueued):
+    plug("a")
+    plug("b", upstreams=["a"], trigger="on_upstream_update")
+    llm = FakeLlm(JUDGE_OK)
+    _run(db, "a", llm)
+    [b_run] = _queued(db, "b")
+    orchestrator.execute_run(db, llm, b_run.id)
+    enqueued.clear()
+
+    hit = orchestrator.request_run(db, "a", trigger="on_demand")
+
+    assert hit.from_cache is True
+    assert enqueued == []  # no new output → nothing to propagate
+
+
+def test_failed_run_does_not_propagate(db, plug, reading, registry, enqueued):
+    plug("a")
+    plug("b", upstreams=["a"], trigger="on_upstream_update")
+
+    def boom(ctx):
+        raise RuntimeError("no output this time")
+
+    registry.get("a").module.run = boom
+    run = _run(db, "a", FakeLlm(JUDGE_OK))
+
+    assert run.status == "failed"
+    assert enqueued == []
+
+
+def test_propagation_error_does_not_fail_the_upstream_run(
+    db, plug, reading, monkeypatch
+):
+    plug("a")
+    plug("b", upstreams=["a"], trigger="on_upstream_update")
+
+    def broken_request_run(*args, **kwargs):
+        raise RuntimeError("queue is down")
+
+    monkeypatch.setattr(orchestrator, "request_run", broken_request_run)
+    run = _run(db, "a", FakeLlm(JUDGE_OK))
+
+    assert db.get(AgentRun, run.id).status == "succeeded"
