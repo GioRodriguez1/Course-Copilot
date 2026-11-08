@@ -1,3 +1,4 @@
+import { Lightbulb } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { SourceRefs } from "../archetypes/SourceRefs";
 import { api, type AgentRun, type OutputItem, type SourceRef } from "../lib/api";
@@ -15,6 +16,7 @@ import { api, type AgentRun, type OutputItem, type SourceRef } from "../lib/api"
  */
 
 const AGENT = "rubber_duck_agent";
+const CHECKING = "Checking your explanation…";
 const MATERIAL_TAGS = ["slides", "personal-notes", "reading"];
 
 const card =
@@ -165,7 +167,7 @@ export function RubberDuck({ pollMs = 1500 }: { pollMs?: number }) {
       explanation: text,
     };
     if (lecture !== null) payload.lecture = lecture;
-    const result = await go("Checking your explanation…", () => runDuck(payload, pollMs));
+    const result = await go(CHECKING, () => runDuck(payload, pollMs));
     if (!result || !mounted.current) return;
     setFeedback(result);
     setChecked(text);
@@ -290,7 +292,7 @@ export function RubberDuck({ pollMs = 1500 }: { pollMs?: number }) {
               disabled={!explanation.trim() || busy !== null}
               onClick={check}
             >
-              {feedback ? "Re-check" : "Explain"}
+              {busy === CHECKING ? "Checking…" : feedback ? "Re-check" : "Explain"}
             </button>
           </div>
         </section>
@@ -440,7 +442,16 @@ function Feedback({
                   You wrote: “{quote}”
                 </p>
               )}
-              {hint && <p className="mt-1 text-sm">Hint: {hint}</p>}
+              {hint && (
+                <p className="mt-1 flex items-start gap-1.5 text-sm">
+                  <Lightbulb
+                    size={16}
+                    aria-hidden="true"
+                    className="mt-0.5 shrink-0 text-amber-500"
+                  />
+                  <span>Hint: {hint}</span>
+                </p>
+              )}
               {shown ? (
                 <>
                   <p className="mt-1 text-sm text-slate-600 dark:text-slate-300">
