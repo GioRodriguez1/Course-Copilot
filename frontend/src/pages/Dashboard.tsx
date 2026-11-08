@@ -20,10 +20,26 @@ function inWeek(dateString: string, which: "this" | "next"): boolean {
   return date >= start && date < end;
 }
 
-export function Dashboard() {
+const DONE = new Set(["succeeded", "failed"]);
+const RUN_WAIT_MS = 5 * 60_000;
+
+/** Why a card has nothing to show, in words the student can act on. */
+function emptyMessage(card: DashboardCard, week: WeekFilter): string {
+  if (!card.run) return "No verified output yet — add resources or press run.";
+  if (card.items.length > 0 && week !== "all")
+    return week === "this" ? "Nothing this week." : "Nothing next week.";
+  return (
+    "The last run found nothing to show. This agent reads resources tagged " +
+    card.manifest.required_resource_tags.join(", ") +
+    " — add or re-tag resources on the Resources page, then press run."
+  );
+}
+
+export function Dashboard({ pollMs = 1500 }: { pollMs?: number }) {
   const [cards, setCards] = useState<DashboardCard[]>([]);
   const [week, setWeek] = useState<WeekFilter>("all");
   const [error, setError] = useState<string | null>(null);
+  const [running, setRunning] = useState<Set<string>>(new Set());
 
   const refresh = useCallback(async () => {
     try {
@@ -42,9 +58,27 @@ export function Dashboard() {
 
   async function runNow(agentId: string) {
     // The explicit button always forces a fresh run; cache hits still
-    // happen on automatic (resource-change) triggers.
-    await api.triggerRun(agentId, undefined, true);
-    refresh();
+    // happen on automatic (resource-change) triggers. The button shows the
+    // run in progress until it finishes, so a click never looks ignored.
+    setRunning((prev) => new Set(prev).add(agentId));
+    try {
+      let run = await api.triggerRun(agentId, undefined, true);
+      const deadline = Date.now() + RUN_WAIT_MS;
+      while (!DONE.has(run.status) && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, pollMs));
+        run = await api.run(run.id);
+      }
+      setError(null);
+    } catch (e) {
+      setError(`Couldn't run ${agentId}: ${String(e)}`);
+    } finally {
+      setRunning((prev) => {
+        const next = new Set(prev);
+        next.delete(agentId);
+        return next;
+      });
+      refresh();
+    }
   }
 
   return (
@@ -103,10 +137,11 @@ export function Dashboard() {
                   )}
                   <button
                     onClick={() => runNow(card.manifest.agent_id)}
+                    disabled={running.has(card.manifest.agent_id)}
                     title="Run now (forces a fresh run, bypassing the cache)"
-                    className="rounded bg-blue-600 px-2 py-1 text-xs text-white hover:bg-blue-700"
+                    className="rounded bg-blue-600 px-2 py-1 text-xs text-white hover:bg-blue-700 disabled:opacity-60"
                   >
-                    run
+                    {running.has(card.manifest.agent_id) ? "running…" : "run"}
                   </button>
                 </div>
               </header>
@@ -119,7 +154,7 @@ export function Dashboard() {
 
               {items.length === 0 ? (
                 <p className="py-4 text-sm text-slate-400 dark:text-slate-500">
-                  {card.run ? "No items." : "No verified output yet — add resources or press run."}
+                  {emptyMessage(card, week)}
                 </p>
               ) : (
                 <div>
