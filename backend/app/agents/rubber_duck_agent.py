@@ -31,6 +31,13 @@ What checks what (docs/custom-agent.md, "Why its output is groundable"):
 - the correct / missing / misconception label: a SECOND, separate LLM
   call that classifies each point without being told the first call's
   label; any disagreement drops the point.
+- before returning, each point is pre-checked with the shipped grounding
+  verifier (one judgment). A point it rejects — usually because the cited
+  excerpt is too narrow for the claim — gets ONE batched repair call that
+  is shown the verifier's reason and may cite better excerpts or narrow
+  the claim; the repair must pass the code checks and the pre-check again.
+  Like the Quiz agent, that costs one extra verification per point, on
+  purpose: the harness's own pass can only drop, not repair.
 
 Claims the materials neither support nor contradict get no item; the page
 marks the parts of the explanation no item quotes as "not checked against
@@ -48,6 +55,7 @@ from pydantic import BaseModel, Field
 
 from app.core.manifest import AgentContext, AgentManifest, ResourceItemView
 from app.core.untrusted import UNTRUSTED_NOTICE, wrap_untrusted
+from app.core.verifier import VerificationPolicy, verify_item
 
 MANIFEST = AgentManifest(
     agent_id="rubber_duck_agent",
@@ -121,6 +129,17 @@ class _LabelCheck(BaseModel):
 
 class _LabelChecks(BaseModel):
     checks: list[_LabelCheck] = Field(default_factory=list)
+
+
+class _Repair(BaseModel):
+    index: int
+    course_says: str
+    hint: str = ""
+    source_refs: list[_SourceRef]
+
+
+class _Repairs(BaseModel):
+    repairs: list[_Repair] = Field(default_factory=list)
 
 
 _OUTLINE_PROMPT = """{notice}
@@ -207,6 +226,28 @@ STUDENT EXPLANATION:
 
 IDEAS:
 {ideas}
+"""
+
+_REPAIR_PROMPT = """{notice}
+
+A grader rejected the feedback points below because the course excerpts
+they cite do not support everything they say. The grader's reason is given
+for each. Fix each point so its citations support every fact in it:
+
+- cite better excerpts: 1 to {max_refs}, each a resource item id with a
+  SHORT VERBATIM excerpt (copied exactly, at most 200 characters) from the
+  course materials; and/or
+- narrow course_says (and hint) to what the cited excerpts actually state.
+
+Keep the same idea, and keep the hint a question that leads toward the
+idea without stating it. If the materials can't support the point, leave
+it out of your answer. Return each fixed point with its index.
+
+POINTS TO FIX:
+{points}
+
+COURSE MATERIALS:
+{materials}
 """
 
 
@@ -571,6 +612,85 @@ def _to_feedback_payload(p: _Point) -> dict:
     return payload
 
 
+class _SinglePass(VerificationPolicy):
+    """In-agent pre-check: one judgment, then repair instead of retrying.
+
+    The first of two judgments per kept point (the harness runs its own
+    afterwards), so a failure can trigger a repair — which the harness's
+    drop-and-disclose pass cannot do.
+    """
+
+    max_attempts = 1
+
+
+def _precheck(ctx: AgentContext, payload: dict) -> str | None:
+    """None if the grounding verifier accepts the point, else its reason."""
+    verdict = verify_item(
+        ctx.llm.db, ctx.llm.client, payload, ctx.llm.agent_run_id, _SinglePass()
+    )
+    return None if verdict.status == "verified" else (verdict.note or "unsupported")
+
+
+def _repair(
+    ctx: AgentContext,
+    failed: list[tuple[int, _Point, str]],
+    explanation: str,
+    materials: _Materials,
+) -> dict[int, dict]:
+    """One batched repair call for points the pre-check rejected.
+
+    A repaired point keeps its label, state and student quote; only what
+    the course says, the hint and the citations may change. It must pass
+    the same code checks and the pre-check again, or it stays dropped.
+    Returns {position among the agreed points: fixed payload}.
+    """
+    if not failed:
+        return {}
+    rows = []
+    for k, (_, p, reason) in enumerate(failed):
+        excerpts = "".join(
+            f"   cited excerpt (item {r.resource_item_id}): {r.excerpt.strip()}\n"
+            for r in p.source_refs
+        )
+        rows.append(
+            f"{k}. label: {p.label.strip()} (state: {p.state.strip().lower()})\n"
+            f"   course_says: {p.course_says.strip()}\n"
+            f"   hint: {p.hint.strip() or '(none)'}\n"
+            f"{excerpts}"
+            f"   grader's reason: {reason}"
+        )
+    repairs: _Repairs = ctx.llm.generate(
+        _REPAIR_PROMPT.format(
+            notice=UNTRUSTED_NOTICE,
+            max_refs=MAX_REFS,
+            # generated from untrusted materials and the explanation
+            points=wrap_untrusted("\n\n".join(rows), source="points to fix"),
+            materials=materials.block,
+        ),
+        response_schema=_Repairs,
+    ).parsed
+
+    by_index = {r.index: r for r in repairs.repairs}
+    fixed: dict[int, dict] = {}
+    for k, (n, p, _) in enumerate(failed):
+        repair = by_index.get(k)
+        if repair is None:
+            continue
+        candidate = p.model_copy(
+            update={
+                "course_says": repair.course_says,
+                "hint": repair.hint,
+                "source_refs": repair.source_refs,
+            }
+        )
+        if point_problem(candidate, explanation, materials.shown, set()):
+            continue
+        payload = _to_feedback_payload(candidate)
+        if _precheck(ctx, payload) is None:
+            fixed[n] = payload
+    return fixed
+
+
 def _run_evaluate(ctx: AgentContext, request: dict) -> list[dict]:
     concept = _text_field(request, "concept")[:200]
     explanation = _text_field(request, "explanation")
@@ -624,15 +744,30 @@ def _run_evaluate(ctx: AgentContext, request: dict) -> list[dict]:
         candidates.append(p)
 
     agrees = _label_agreement(ctx, candidates, explanation_block)
-    kept = [_to_feedback_payload(p) for p, ok in zip(candidates, agrees) if ok]
-    label_disagreements = len(candidates) - len(kept)
+    agreed = [p for p, ok in zip(candidates, agrees) if ok]
+
+    # Pre-check with the grounding verifier; repair what fails, once.
+    results: list[dict | None] = []
+    failed: list[tuple[int, _Point, str]] = []
+    for n, p in enumerate(agreed):
+        payload = _to_feedback_payload(p)
+        reason = _precheck(ctx, payload)
+        results.append(payload if reason is None else None)
+        if reason is not None:
+            failed.append((n, p, reason))
+    repaired = _repair(ctx, failed, explanation, materials)
+    for n, payload in repaired.items():
+        results[n] = payload
+    kept = [payload for payload in results if payload is not None]
 
     notes.update(
         {
             "points_generated": len(feedback.points),
             "points_considered": min(len(feedback.points), MAX_POINTS),
             "rejected_by_code": rejected,
-            "label_disagreements": label_disagreements,
+            "label_disagreements": len(candidates) - len(agreed),
+            "failed_precheck": len(failed),
+            "repaired": len(repaired),
             "passed_agent_check": len(kept),
         }
     )

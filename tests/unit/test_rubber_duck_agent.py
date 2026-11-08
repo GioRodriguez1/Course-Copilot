@@ -314,15 +314,94 @@ def test_gap_without_hint_is_rejected(db, registry, items, enqueued):
     assert run.verification_summary["notice"].startswith("Nothing could be checked")
 
 
-def test_verifier_drops_are_disclosed_not_padded(db, registry, items, enqueued):
-    llm = _feedback_llm(
-        items, ["correct", "misconception", "missing"], judge=[JUDGE_OK, JUDGE_NO]
-    )
+def test_unrepairable_points_are_dropped_and_disclosed_not_padded(
+    db, registry, items, enqueued
+):
+    # every judgment fails and the repair call fixes nothing
+    llm = _feedback_llm(items, ["correct", "misconception", "missing"], judge=JUDGE_NO)
     run = _evaluate(db, llm)
-    # first judgment passes, every later one (including retries) fails
-    assert len(_verified(run)) == 1
-    assert run.verification_summary["items_dropped"] == 2
-    assert _notes(run)["passed_agent_check"] == 3
+    assert _verified(run) == []
+    notes = _notes(run)
+    assert notes["failed_precheck"] == 3
+    assert notes["repaired"] == 0
+    assert notes["passed_agent_check"] == 0
+    assert run.verification_summary["notice"].startswith("Nothing could be checked")
+
+
+NARROW = "A queue is FIFO"
+RANGES_REASON = "the excerpt does not mention where enqueue adds elements"
+
+
+def _one_gap_llm(items, repairs, judge):
+    s5 = items["slides-05.pdf"]
+    gap = _point(
+        s5,
+        "Where elements join",
+        "missing",
+        NARROW,
+        hint="Which end does a new element join?",
+        says="A queue is FIFO and enqueue adds at the back.",
+    )
+    return FakeLlm(
+        {
+            "_Feedback": {"points": [gap]},
+            "_LabelChecks": {"checks": [{"index": 0, "state": "missing"}]},
+            "_Repairs": {"repairs": repairs},
+            "_JudgeResponse": judge,
+        }
+    )
+
+
+def test_failed_point_is_repaired_with_better_excerpts(db, registry, items, enqueued):
+    s5 = items["slides-05.pdf"]
+    fix = {
+        "index": 0,
+        "course_says": "A queue is FIFO and enqueue adds at the back.",
+        "hint": "Which end does a new element join?",
+        "source_refs": [
+            {"resource_item_id": s5.id, "excerpt": NARROW},
+            {"resource_item_id": s5.id, "excerpt": "Enqueue adds at the back"},
+        ],
+    }
+    # pre-check fails, then the repaired point passes (and the harness agrees)
+    judge = [{"supported": False, "reason": RANGES_REASON}, JUDGE_OK]
+    llm = _one_gap_llm(items, [fix], judge)
+    run = _evaluate(db, llm)
+
+    (kept,) = _verified(run)
+    assert [r["excerpt"] for r in kept["source_refs"]] == [
+        NARROW,
+        "Enqueue adds at the back",
+    ]
+    assert kept["state"] == "missing" and kept["label"] == "Where elements join"
+    # the repair call was told why the point failed
+    assert RANGES_REASON in _prompts(llm, "_Repairs")[0]
+    assert _notes(run)["failed_precheck"] == 1
+    assert _notes(run)["repaired"] == 1
+
+
+def test_repair_that_invents_an_excerpt_stays_dropped(db, registry, items, enqueued):
+    s5 = items["slides-05.pdf"]
+    fix = {
+        "index": 0,
+        "course_says": "Enqueue adds at the back.",
+        "hint": "Which end?",
+        "source_refs": [{"resource_item_id": s5.id, "excerpt": "not on the slide"}],
+    }
+    llm = _one_gap_llm(items, [fix], [JUDGE_NO, JUDGE_OK])
+    run = _evaluate(db, llm)
+    assert _verified(run) == []
+    assert _notes(run)["repaired"] == 0
+    # rejected by code, so the invented repair was never even judged
+    assert len(_prompts(llm, "_JudgeResponse")) == 1
+
+
+def test_no_repair_call_when_every_point_passes(db, registry, items, enqueued):
+    llm = _feedback_llm(items, ["correct", "misconception", "missing"])
+    run = _evaluate(db, llm)
+    assert len(_verified(run)) == 3
+    assert _prompts(llm, "_Repairs") == []
+    assert _notes(run)["failed_precheck"] == 0
 
 
 def test_topic_not_in_materials_is_honestly_empty(db, registry, items, enqueued):
