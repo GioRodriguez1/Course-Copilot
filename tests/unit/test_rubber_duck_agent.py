@@ -85,7 +85,7 @@ def _topic(item, name, excerpt, summary=None):
     return {
         "name": name,
         "summary": summary or f"The materials describe {name}.",
-        "source_ref": {"resource_item_id": item.id, "excerpt": excerpt},
+        "source_refs": [{"resource_item_id": item.id, "excerpt": excerpt}],
     }
 
 
@@ -96,7 +96,7 @@ def _point(item, label, state, excerpt, quote="", hint="", says=None):
         "course_says": says or f"The course says {label}.",
         "hint": hint,
         "student_quote": quote,
-        "source_ref": {"resource_item_id": item.id, "excerpt": excerpt},
+        "source_refs": [{"resource_item_id": item.id, "excerpt": excerpt}],
     }
 
 
@@ -397,3 +397,50 @@ def test_short_items_hand_their_unused_budget_to_long_ones():
     shares = duck._shares([_view(1, 50_000), _view(2, 500), _view(3, 900)])
     assert shares[2] == 500 and shares[3] == 900
     assert shares[1] == duck.TOTAL_CHARS - 1_400
+
+
+def test_a_point_may_cite_several_excerpts_and_each_is_checked(
+    db, registry, items, enqueued
+):
+    s5, n5 = items["slides-05.pdf"], items["notes-05.md"]
+    two_refs = _point(
+        s5,
+        "Front of the queue",
+        "missing",
+        "Dequeue removes the front",
+        hint="What can you do with the front element?",
+    )
+    two_refs["source_refs"].append(
+        {"resource_item_id": n5.id, "excerpt": "Peek returns the front"}
+    )
+    # an exact repeat is collapsed, not shown twice
+    two_refs["source_refs"].append(dict(two_refs["source_refs"][0]))
+    one_bad = _point(
+        s5, "Circular buffer", "missing", "A circular buffer", hint="Arrays?"
+    )
+    one_bad["source_refs"].append({"resource_item_id": s5.id, "excerpt": "made up"})
+    llm = FakeLlm(
+        {
+            "_Feedback": {"points": [two_refs, one_bad]},
+            "_LabelChecks": {"checks": [{"index": 0, "state": "missing"}]},
+            "_JudgeResponse": JUDGE_OK,
+        }
+    )
+    run = _evaluate(db, llm)
+    (kept,) = _verified(run)
+    assert [r["excerpt"] for r in kept["source_refs"]] == [
+        "Dequeue removes the front",
+        "Peek returns the front",
+    ]
+    # one invented excerpt sinks the whole point
+    assert _notes(run)["rejected_by_code"] == {
+        f"excerpt not found verbatim in item {s5.id}": 1
+    }
+    # the label check sees every excerpt
+    assert "Peek returns the front" in _prompts(llm, "_LabelChecks")[0]
+
+
+def test_too_many_excerpts_is_rejected():
+    refs = [duck._SourceRef(resource_item_id=1, excerpt="a")] * (duck.MAX_REFS + 1)
+    assert duck.refs_problem(refs, {1: "a"}) == f"more than {duck.MAX_REFS} source_refs"
+    assert duck.refs_problem([], {1: "a"}) == "no source_refs"

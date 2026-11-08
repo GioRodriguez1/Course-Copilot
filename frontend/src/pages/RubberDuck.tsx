@@ -278,7 +278,7 @@ export function RubberDuck({ pollMs = 1500 }: { pollMs?: number }) {
           <textarea
             aria-label="Your explanation"
             className={`${input} h-32 w-full`}
-            placeholder={`Explain ${topic.label} as if teaching a friend…`}
+            placeholder={`Explain ${topic.label} as if teaching a rubber duck…`}
             value={explanation}
             onChange={(e) => setExplanation(e.target.value)}
           />

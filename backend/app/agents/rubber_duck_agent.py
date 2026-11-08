@@ -71,6 +71,7 @@ MAX_POINTS = 6
 MAX_TOPICS = 12
 MAX_EXPLANATION_CHARS = 4_000
 MAX_EXCERPT_CHARS = 300
+MAX_REFS = 3  # citations per topic / point
 # Prompt budget for all materials together. A whole lecture's slide deck
 # usually arrives as ONE item (one PDF), so items are not capped one by one:
 # short items give their unused share to long ones (see _shares).
@@ -92,7 +93,7 @@ class _SourceRef(BaseModel):
 class _Topic(BaseModel):
     name: str
     summary: str  # one sentence: what the materials say about it
-    source_ref: _SourceRef
+    source_refs: list[_SourceRef]  # 1..MAX_REFS excerpts that support it
 
 
 class _Outline(BaseModel):
@@ -105,7 +106,7 @@ class _Point(BaseModel):
     course_says: str  # what the materials say, in one or two sentences
     hint: str = ""  # a guiding question (required for missing/misconception)
     student_quote: str = ""  # verbatim from the explanation; "" when missing
-    source_ref: _SourceRef
+    source_refs: list[_SourceRef]  # 1..MAX_REFS excerpts that support it
 
 
 class _Feedback(BaseModel):
@@ -131,9 +132,12 @@ materials below{focus}. At most {max_topics} topics, each a short name
 For every topic:
 - summary: one sentence stating what the materials say about it. Nothing
   from outside the materials.
-- source_ref: the resource item id it comes from, with a SHORT VERBATIM
-  excerpt (copied exactly, at most 200 characters) where the materials
-  introduce it and that supports the summary.
+- source_refs: 1 to {max_refs} citations, each a resource item id with a
+  SHORT VERBATIM excerpt (copied exactly, at most 200 characters). The
+  first is where the materials introduce the topic. Together they must
+  support EVERY fact in the summary: a grader will check the summary
+  against these excerpts alone. If a fact isn't in an excerpt you cite,
+  cite another excerpt or leave the fact out of the summary.
 
 COURSE MATERIALS:
 {materials}
@@ -170,14 +174,18 @@ about the topic.
 For every point:
 - label: a short name for the idea (2-5 words).
 - course_says: what the materials say about it, in one or two sentences,
-  using only the materials.
+  stating ONLY what the excerpts you cite say.
 - hint: for "missing" and "misconception", one question that leads the
   student toward the idea WITHOUT stating the answer. Empty for "correct".
 - student_quote: for "correct" and "misconception", the exact words from
   the explanation the point is about (copied verbatim, a phrase or one
   sentence). Empty for "missing".
-- source_ref: the resource item id with a SHORT VERBATIM excerpt (copied
-  exactly, at most 200 characters) that supports course_says.
+- source_refs: 1 to {max_refs} citations, each a resource item id with a
+  SHORT VERBATIM excerpt (copied exactly, at most 200 characters).
+  Together they must support EVERY fact in course_says and hint: a grader
+  will check them against these excerpts alone, and the student sees
+  them when they reveal the point. If a fact isn't in an excerpt you
+  cite, cite another excerpt or leave the fact out.
 
 COURSE MATERIALS:
 {materials}
@@ -187,7 +195,7 @@ _LABEL_PROMPT = """{notice}
 
 You are checking feedback on a student's explanation. For each numbered
 idea below, decide independently how the STUDENT EXPLANATION treats it,
-using the cited course excerpt as the truth:
+using the cited course excerpts as the truth:
 - "correct": the explanation states it consistently with the excerpt.
 - "misconception": the explanation states something the excerpt
   contradicts.
@@ -372,6 +380,19 @@ def excerpt_problem(ref: _SourceRef, shown: dict[int, str]) -> str | None:
     return None
 
 
+def refs_problem(refs: list[_SourceRef], shown: dict[int, str]) -> str | None:
+    """Every citation must check out; a point needs 1..MAX_REFS of them."""
+    if not refs:
+        return "no source_refs"
+    if len(refs) > MAX_REFS:
+        return f"more than {MAX_REFS} source_refs"
+    for ref in refs:
+        problem = excerpt_problem(ref, shown)
+        if problem:
+            return problem
+    return None
+
+
 def quote_in_explanation(quote: str, explanation: str) -> bool:
     """Lenient match: case, spacing and punctuation are ignored, and a quote
     the model shortened with "..." matches when every piece is present, in
@@ -406,16 +427,34 @@ def point_problem(
     if state in ("correct", "misconception"):
         if not quote_in_explanation(p.student_quote, explanation):
             return "student_quote not found in the explanation"
-    problem = excerpt_problem(p.source_ref, shown)
-    if problem:
-        return problem
-    return None
+    return refs_problem(p.source_refs, shown)
 
 
-def _excerpt_position(ref: _SourceRef, materials: _Materials) -> tuple:
-    text = _normalize(materials.shown[ref.resource_item_id])
-    offset = text.find(_normalize(ref.excerpt))
-    return (*materials.rank[ref.resource_item_id], offset)
+def _excerpt_position(refs: list[_SourceRef], materials: _Materials) -> tuple:
+    """Where a topic first appears: its earliest cited excerpt."""
+
+    def position(ref: _SourceRef) -> tuple:
+        text = _normalize(materials.shown[ref.resource_item_id])
+        offset = text.find(_normalize(ref.excerpt))
+        return (*materials.rank[ref.resource_item_id], offset)
+
+    return min(position(r) for r in refs)
+
+
+def _dump_refs(refs: list[_SourceRef]) -> list[dict]:
+    """Citations without exact repeats (models sometimes cite one twice)."""
+    out, seen = [], set()
+    for ref in refs:
+        key = (ref.resource_item_id, _normalize(ref.excerpt))
+        if key not in seen:
+            seen.add(key)
+            out.append(
+                {
+                    "resource_item_id": ref.resource_item_id,
+                    "excerpt": ref.excerpt.strip(),
+                }
+            )
+    return out
 
 
 # ── Outline mode ─────────────────────────────────────────────────────────────
@@ -452,6 +491,7 @@ def _run_outline(ctx: AgentContext, request: dict) -> list[dict]:
             notice=UNTRUSTED_NOTICE,
             focus=focus,
             max_topics=MAX_TOPICS,
+            max_refs=MAX_REFS,
             materials=materials.block,
         ),
         response_schema=_Outline,
@@ -463,15 +503,15 @@ def _run_outline(ctx: AgentContext, request: dict) -> list[dict]:
         name, summary = topic.name.strip(), topic.summary.strip()
         if not name or not summary or _normalize(name) in seen:
             continue
-        if excerpt_problem(topic.source_ref, materials.shown):
+        if refs_problem(topic.source_refs, materials.shown):
             continue
         seen.add(_normalize(name))
         payload = {
             "label": name,
             "detail": summary,
-            "source_refs": [topic.source_ref.model_dump()],
+            "source_refs": _dump_refs(topic.source_refs),
         }
-        kept.append((_excerpt_position(topic.source_ref, materials), payload))
+        kept.append((_excerpt_position(topic.source_refs, materials), payload))
         if len(kept) >= MAX_TOPICS:
             break
 
@@ -491,7 +531,7 @@ def _run_outline(ctx: AgentContext, request: dict) -> list[dict]:
 def _ideas_block(points: list[_Point]) -> str:
     rows = [
         f"{n}. {p.label.strip()}: {p.course_says.strip()}\n"
-        f"   course excerpt: {p.source_ref.excerpt.strip()}"
+        + "".join(f"   course excerpt: {r.excerpt.strip()}\n" for r in p.source_refs)
         for n, p in enumerate(points)
     ]
     # generated from untrusted materials and the explanation
@@ -522,7 +562,7 @@ def _to_feedback_payload(p: _Point) -> dict:
         "label": p.label.strip(),
         "detail": p.course_says.strip(),
         "state": state,
-        "source_refs": [p.source_ref.model_dump()],
+        "source_refs": _dump_refs(p.source_refs),
     }
     if state != "correct" and p.hint.strip():
         payload["hint"] = p.hint.strip()
@@ -564,6 +604,7 @@ def _run_evaluate(ctx: AgentContext, request: dict) -> list[dict]:
         _EVALUATE_PROMPT.format(
             notice=UNTRUSTED_NOTICE,
             max_points=MAX_POINTS,
+            max_refs=MAX_REFS,
             concept=wrap_untrusted(concept, source="student topic"),
             explanation=explanation_block,
             materials=materials.block,
