@@ -71,8 +71,10 @@ MAX_POINTS = 6
 MAX_TOPICS = 12
 MAX_EXPLANATION_CHARS = 4_000
 MAX_EXCERPT_CHARS = 300
-ITEM_CHARS = 6_000  # per resource item, in a prompt
-TOTAL_CHARS = 40_000  # all materials together
+# Prompt budget for all materials together. A whole lecture's slide deck
+# usually arrives as ONE item (one PDF), so items are not capped one by one:
+# short items give their unused share to long ones (see _shares).
+TOTAL_CHARS = 40_000
 MIN_ITEM_CHARS = 1_500  # smallest useful share when the budget is split
 
 # Tags ranked for ordering: slides define lecture order, notes/readings follow.
@@ -290,18 +292,32 @@ class _Materials(BaseModel):
     left_out_item_ids: list[int]
 
 
+def _shares(items: list[ResourceItemView]) -> dict[int, int]:
+    """Characters of each item to show, splitting TOTAL_CHARS fairly.
+
+    Shortest items are served first and take only what they need; whatever
+    they leave goes to the longer ones. One long slide deck alone gets the
+    whole budget; with many items each still gets at least MIN_ITEM_CHARS
+    (those that then don't fit are left out and reported).
+    """
+    shares: dict[int, int] = {}
+    remaining = TOTAL_CHARS
+    by_length = sorted(items, key=lambda i: len(i.content))
+    for k, item in enumerate(by_length):
+        fair = max(MIN_ITEM_CHARS, remaining // (len(by_length) - k))
+        shares[item.id] = min(len(item.content), fair)
+        remaining = max(0, remaining - shares[item.id])
+    return shares
+
+
 def _materials_block(items: list[ResourceItemView]) -> _Materials:
     """The prompt's materials, in slide order, sharing the budget fairly."""
     ordered = sorted(items, key=_rank)
     shown: dict[int, str] = {}
     blocks, truncated, left_out, used = [], [], [], 0
-    share = (
-        max(MIN_ITEM_CHARS, min(ITEM_CHARS, TOTAL_CHARS // len(ordered)))
-        if ordered
-        else 0
-    )
+    shares = _shares(ordered)
     for item in ordered:
-        text = item.content[:share]
+        text = item.content[: shares[item.id]]
         if used + len(text) > TOTAL_CHARS:
             left_out.append(item.id)
             continue

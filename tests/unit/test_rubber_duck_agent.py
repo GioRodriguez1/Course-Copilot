@@ -372,3 +372,28 @@ def test_revised_explanation_is_not_served_from_cache(db, registry, items, enque
         },
     )
     assert not revised.from_cache
+
+
+def _view(item_id, length):
+    return duck.ResourceItemView(
+        id=item_id,
+        resource_id=1,
+        kind="file",
+        locator="/x",
+        path=f"{item_id}.md",
+        title="",
+        content="x" * length,
+        tags=["slides"],
+        meta={},
+    )
+
+
+def test_one_long_slide_deck_gets_the_whole_budget():
+    assert duck._shares([_view(1, 16_655)]) == {1: 16_655}
+    assert duck._shares([_view(1, 90_000)]) == {1: duck.TOTAL_CHARS}
+
+
+def test_short_items_hand_their_unused_budget_to_long_ones():
+    shares = duck._shares([_view(1, 50_000), _view(2, 500), _view(3, 900)])
+    assert shares[2] == 500 and shares[3] == 900
+    assert shares[1] == duck.TOTAL_CHARS - 1_400
