@@ -23,7 +23,6 @@ from bs4 import BeautifulSoup
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from app.core.ingestion.extract import expand_embedded_data
 from app.core.llm import LlmClient
 
 # Tags a crawled link can receive (a link off the schedule is never e.g.
@@ -44,8 +43,7 @@ class CandidateLink:
 
 def extract_links(html: str, base_url: str) -> list[CandidateLink]:
     """Deterministic pass: candidate outbound links with context."""
-    # links inside embedded JSON page data (e.g. the schedule's cells) count
-    soup = BeautifulSoup(expand_embedded_data(html), "html.parser")
+    soup = BeautifulSoup(html, "html.parser")
     for nav in soup.find_all("nav"):
         nav.decompose()
 
