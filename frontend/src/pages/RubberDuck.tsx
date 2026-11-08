@@ -42,6 +42,7 @@ interface Result {
   items: OutputItem[];
   notes: Record<string, unknown>;
   notice: string | null;
+  dropped: number; // dropped by the harness's own verification pass
 }
 
 /** Start a run, wait for it, and return its verified output. */
@@ -62,6 +63,7 @@ async function runDuck(payload: Record<string, unknown>, pollMs: number): Promis
     items: [...output.items].sort((a, b) => a.position - b.position),
     notes: summary?.agent_notes ?? {},
     notice: summary?.notice ?? null,
+    dropped: summary?.items_dropped ?? 0,
   };
 }
 
@@ -312,6 +314,66 @@ export function RubberDuck({ pollMs = 1500 }: { pollMs?: number }) {
   );
 }
 
+const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+
+/**
+ * Plain-language account of feedback points the duck found but isn't
+ * showing, and why — instead of a bare "1 of 5 points could be verified".
+ */
+export function leftOutReasons(result: Result): string[] {
+  const n = (key: string) => Number(result.notes[key] ?? 0) || 0;
+  const badQuotes = Object.values(
+    (result.notes.rejected_by_code as Record<string, number> | undefined) ?? {},
+  ).reduce((a, b) => a + (Number(b) || 0), 0);
+  const unsure = n("label_disagreements");
+  const unsupported = Math.max(0, n("failed_precheck") - n("repaired")) + result.dropped;
+  const reasons: string[] = [];
+  if (badQuotes)
+    reasons.push(
+      `${plural(badQuotes, "point", "points")} quoted your materials or your explanation inaccurately.`,
+    );
+  if (unsure)
+    reasons.push(
+      `${plural(unsure, "point", "points")}: a second check couldn't agree whether you got ${
+        unsure === 1 ? "it" : "them"
+      } right, so the duck didn't guess.`,
+    );
+  if (unsupported)
+    reasons.push(
+      `${plural(unsupported, "point wasn't", "points weren't")} fully backed up by what your materials say.`,
+    );
+  return reasons;
+}
+
+function LeftOut({ result, considered }: { result: Result; considered: number }) {
+  const hidden = considered - result.items.length;
+  if (hidden <= 0) return null;
+  const reasons = leftOutReasons(result);
+  const unsure = Number(result.notes.label_disagreements ?? 0) > 0;
+  return (
+    <div className="rounded-md bg-slate-50 p-3 text-sm text-slate-600 dark:bg-slate-800/60 dark:text-slate-300">
+      <p>
+        The duck found {considered} points about your explanation and is showing the{" "}
+        {result.items.length} it could confirm against your materials.{" "}
+        {plural(hidden, "point was", "points were")} left out:
+      </p>
+      {reasons.length > 0 && (
+        <ul className="mt-1 list-disc pl-5">
+          {reasons.map((r) => (
+            <li key={r}>{r}</li>
+          ))}
+        </ul>
+      )}
+      {unsure && (
+        <p className="mt-1">
+          Tip: say what each idea <em>is</em> or <em>does</em>, not just its name. A list of
+          terms is hard to check.
+        </p>
+      )}
+    </div>
+  );
+}
+
 function Summary({ items }: { items: OutputItem[] }) {
   const count = (state: string) => items.filter((i) => i.payload.state === state).length;
   const correct = count("correct");
@@ -352,15 +414,11 @@ function Feedback({
     <section className={card} aria-label="Feedback">
       <h2 className="mb-2 font-semibold">Feedback</h2>
       {items.length > 0 && <Summary items={items} />}
-      {items.length === 0 ? (
+      {items.length === 0 && (
         <p className="text-sm text-amber-700">{notice ?? "Nothing could be checked."}</p>
-      ) : (
-        considered > items.length && (
-          <p className="mb-2 text-sm text-slate-500">
-            {items.length} of {considered} points could be verified against your materials.
-          </p>
-        )
       )}
+      <LeftOut result={result} considered={considered} />
+      {items.length > 0 && <div className="mb-3" />}
 
       <ul className="space-y-3">
         {items.map((item) => {

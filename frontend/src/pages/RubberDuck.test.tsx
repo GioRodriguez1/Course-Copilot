@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentRun, OutputItem } from "../lib/api";
 import { fakeFetch, type Reply } from "../test/fakeFetch";
-import { RubberDuck, uncheckedSentences } from "./RubberDuck";
+import { leftOutReasons, RubberDuck, uncheckedSentences } from "./RubberDuck";
 
 afterEach(() => {
   cleanup();
@@ -89,7 +89,10 @@ function setup() {
       current =
         payload.mode === "outline"
           ? { run: run(id, { mode: "outline" }), items: OUTLINE }
-          : { run: run(id, { mode: "evaluate", points_considered: 3 }), items: FEEDBACK };
+          : {
+              run: run(id, { mode: "evaluate", points_considered: 3, label_disagreements: 1 }),
+              items: FEEDBACK,
+            };
       // first poll still running, to exercise the wait loop
       return { status: 202, body: { ...current.run, status: "queued" } };
     }
@@ -129,7 +132,11 @@ describe("RubberDuck page", () => {
 
     const feedback = await screen.findByLabelText("Feedback");
     expect(posted[1]).toMatchObject({ mode: "evaluate", concept: "FIFO order", lecture: 5 });
-    expect(within(feedback).getByText("2 of 3 points could be verified against your materials.")).toBeTruthy();
+    expect(
+      within(feedback).getByText(/The duck found 3 points about your explanation and is showing the 2/),
+    ).toBeTruthy();
+    expect(within(feedback).getByText(/a second check couldn't agree whether you got it right/)).toBeTruthy();
+    expect(within(feedback).getByText(/not just its name/)).toBeTruthy();
     expect(within(feedback).getByText("1 correct · 0 missing · 1 misconception")).toBeTruthy();
     expect(within(feedback).getByText(/Each missing or wrong point has a hint/)).toBeTruthy();
     expect(within(feedback).getByText("Hint: Which end does a new element join?")).toBeTruthy();
@@ -196,5 +203,26 @@ describe("uncheckedSentences", () => {
   it("marks sentences no quote covers, ignoring case and punctuation", () => {
     const text = "A queue is FIFO. Enqueue adds at the back! Queues are fast.";
     expect([...uncheckedSentences(text, ["a queue is fifo", "enqueue ... the back"])]).toEqual([2]);
+  });
+});
+
+describe("leftOutReasons", () => {
+  it("explains each kind of left-out point in plain words", () => {
+    const reasons = leftOutReasons({
+      items: [],
+      notice: null,
+      dropped: 1,
+      notes: {
+        rejected_by_code: { "excerpt not found verbatim in item 3": 1 },
+        label_disagreements: 3,
+        failed_precheck: 2,
+        repaired: 1,
+      },
+    });
+    expect(reasons).toEqual([
+      "1 point quoted your materials or your explanation inaccurately.",
+      "3 points: a second check couldn't agree whether you got them right, so the duck didn't guess.",
+      "2 points weren't fully backed up by what your materials say.",
+    ]);
   });
 });

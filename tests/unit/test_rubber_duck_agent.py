@@ -523,3 +523,65 @@ def test_too_many_excerpts_is_rejected():
     refs = [duck._SourceRef(resource_item_id=1, excerpt="a")] * (duck.MAX_REFS + 1)
     assert duck.refs_problem(refs, {1: "a"}) == f"more than {duck.MAX_REFS} source_refs"
     assert duck.refs_problem([], {1: "a"}) == "no source_refs"
+
+
+def test_naming_a_term_counts_as_missing_not_correct(db, registry, items, enqueued):
+    s5 = items["slides-05.pdf"]
+    named = _point(
+        s5,
+        "FIFO order",
+        "correct",
+        "A queue is FIFO",
+        quote="FIFO",
+        hint="What does FIFO say about which element leaves first?",
+    )
+    llm = FakeLlm(
+        {
+            "_Feedback": {"points": [named]},
+            # the independent check sees a bare name as missing, and agrees
+            "_LabelChecks": {"checks": [{"index": 0, "state": "missing"}]},
+            "_JudgeResponse": JUDGE_OK,
+        }
+    )
+    run = _evaluate(db, llm, explanation="Queues: FIFO, enqueue, dequeue.")
+    (kept,) = _verified(run)
+    assert kept["state"] == "missing"
+    assert "student_quote" not in kept
+    assert kept["hint"] == "What does FIFO say about which element leaves first?"
+    assert _notes(run)["named_only"] == 1
+    assert _notes(run)["label_disagreements"] == 0
+
+
+def test_a_real_statement_stays_correct():
+    p = duck._Point(
+        label="FIFO",
+        state="correct",
+        course_says="A queue is FIFO.",
+        student_quote="the first one in is the first one out",
+        source_refs=[duck._SourceRef(resource_item_id=1, excerpt="FIFO")],
+    )
+    assert duck.demote_bare_name(p) is p
+
+
+def test_wrong_item_id_is_corrected_when_the_excerpt_proves_the_source():
+    shown = {3: "Even at temperature 0.0, output can vary.", 4: "Other notes."}
+    wrong = duck._SourceRef(resource_item_id=10, excerpt="even at temperature 0.0")
+    (fixed,) = duck.fix_ref_ids([wrong], shown)
+    assert fixed.resource_item_id == 3
+    # an excerpt found nowhere (or in several items) is left for rejection
+    made_up = duck._SourceRef(resource_item_id=10, excerpt="not anywhere")
+    assert duck.fix_ref_ids([made_up], shown)[0].resource_item_id == 10
+    both = {3: "same text", 4: "same text"}
+    ambiguous = duck._SourceRef(resource_item_id=10, excerpt="same text")
+    assert duck.fix_ref_ids([ambiguous], both)[0].resource_item_id == 10
+
+
+def test_lecture_number_is_not_printed_next_to_the_item_id(
+    db, registry, items, enqueued
+):
+    s5 = items["slides-05.pdf"]
+    llm = FakeLlm({"_Outline": {"topics": []}})
+    _run(db, llm, {"mode": "outline", "lecture": 5})
+    prompt = _prompts(llm, "_Outline")[0]
+    assert f"[resource_item_id = {s5.id}]\n" in prompt
+    assert "lecture 5]" not in prompt

@@ -162,6 +162,19 @@ COURSE MATERIALS:
 {materials}
 """
 
+# One definition of the three states, shared by the feedback call and the
+# independent label check: when they defined "correct" differently (one
+# counted naming a term, the other didn't), they disagreed on most points
+# of a terse explanation and every disagreement was dropped.
+_STATE_RULES = """- "correct": the explanation STATES the idea — says what it is, does or
+  why — consistently with the course materials. Merely naming a term
+  ("pretraining", "attention") without saying anything about it is NOT
+  correct: treat the idea as "missing".
+- "misconception": the explanation states something about the idea that
+  the course materials contradict.
+- "missing": the explanation does not state the idea (it is absent, or
+  only named)."""
+
 _EVALUATE_PROMPT = """{notice}
 
 A student is explaining a topic in their own words to check their
@@ -175,11 +188,7 @@ STUDENT EXPLANATION:
 {explanation}
 
 Each point has a state:
-- "correct": the explanation states something the materials support.
-- "misconception": the explanation states something the materials
-  contradict.
-- "missing": an important idea the materials state about this topic that
-  the explanation leaves out.
+{state_rules}
 Do NOT make a point about anything the materials neither support nor
 contradict; leave such statements out entirely.
 
@@ -194,8 +203,8 @@ For every point:
 - label: a short name for the idea (2-5 words).
 - course_says: what the materials say about it, in one or two sentences,
   stating ONLY what the excerpts you cite say.
-- hint: for "missing" and "misconception", one question that leads the
-  student toward the idea WITHOUT stating the answer. Empty for "correct".
+- hint: one question that leads the student toward the idea WITHOUT
+  stating the answer. Give one for EVERY point, "correct" ones included.
 - student_quote: for "correct" and "misconception", the exact words from
   the explanation the point is about (copied verbatim, a phrase or one
   sentence). Empty for "missing".
@@ -215,10 +224,7 @@ _LABEL_PROMPT = """{notice}
 You are checking feedback on a student's explanation. For each numbered
 idea below, decide independently how the STUDENT EXPLANATION treats it,
 using the cited course excerpts as the truth:
-- "correct": the explanation states it consistently with the excerpt.
-- "misconception": the explanation states something the excerpt
-  contradicts.
-- "missing": the explanation does not state it at all.
+{state_rules}
 Return one check per idea, with its index, the state and a short reason.
 
 STUDENT EXPLANATION:
@@ -374,15 +380,14 @@ def _materials_block(items: list[ResourceItemView]) -> _Materials:
         shown[item.id] = text
         if len(text) < len(item.content):
             truncated.append(item.id)
+        # The lecture number goes inside the block, away from the id: with
+        # "[resource item 3, lecture 10]" the model cited item 10.
         lecture = item.meta.get("lecture_number")
-        header = f"[resource item {item.id}" + (
-            f", lecture {lecture}]" if lecture is not None else "]"
-        )
+        about = f"lecture: {lecture}\n" if lecture is not None else ""
         blocks.append(
-            header
-            + "\n"
+            f"[resource_item_id = {item.id}]\n"
             + wrap_untrusted(
-                f"title: {item.title or item.path}\n{text}",
+                f"title: {item.title or item.path}\n{about}{text}",
                 source=item.path or item.locator,
             )
         )
@@ -421,6 +426,26 @@ def excerpt_problem(ref: _SourceRef, shown: dict[int, str]) -> str | None:
     return None
 
 
+def fix_ref_ids(refs: list[_SourceRef], shown: dict[int, str]) -> list[_SourceRef]:
+    """Correct a citation's item id when its excerpt proves where it is from.
+
+    If the cited item wasn't shown or doesn't contain the excerpt, but the
+    excerpt appears verbatim in exactly ONE shown item, that item is the
+    source (the model mixed up ids). Anything else is left as is, for
+    excerpt_problem to reject.
+    """
+    fixed = []
+    for ref in refs:
+        excerpt = _normalize(ref.excerpt)
+        text = shown.get(ref.resource_item_id)
+        if excerpt and (text is None or excerpt not in _normalize(text)):
+            homes = [i for i, t in shown.items() if excerpt in _normalize(t)]
+            if len(homes) == 1:
+                ref = ref.model_copy(update={"resource_item_id": homes[0]})
+        fixed.append(ref)
+    return fixed
+
+
 def refs_problem(refs: list[_SourceRef], shown: dict[int, str]) -> str | None:
     """Every citation must check out; a point needs 1..MAX_REFS of them."""
     if not refs:
@@ -450,6 +475,26 @@ def quote_in_explanation(quote: str, explanation: str) -> bool:
             return False
         start = found + len(piece)
     return True
+
+
+MAX_NAME_WORDS = 2  # a "correct" quote this short only names the idea
+
+
+def demote_bare_name(p: _Point) -> _Point:
+    """A "correct" point whose quote is a bare term is really "missing".
+
+    _STATE_RULES says naming a term isn't stating the idea, but the
+    feedback call doesn't reliably follow it (it marked "Pretraining" in a
+    list of terms as correct), while the label check does — so every such
+    point was dropped as a disagreement, hiding exactly the gaps the student
+    needs to see. Enforced in code instead: the point becomes "missing"
+    (its quote dropped; the hint every point carries is then shown).
+    """
+    if p.state.strip().lower() != "correct":
+        return p
+    if len(_words(p.student_quote).split()) > MAX_NAME_WORDS:
+        return p
+    return p.model_copy(update={"state": "missing", "student_quote": ""})
 
 
 def point_problem(
@@ -544,6 +589,9 @@ def _run_outline(ctx: AgentContext, request: dict) -> list[dict]:
         name, summary = topic.name.strip(), topic.summary.strip()
         if not name or not summary or _normalize(name) in seen:
             continue
+        topic = topic.model_copy(
+            update={"source_refs": fix_ref_ids(topic.source_refs, materials.shown)}
+        )
         if refs_problem(topic.source_refs, materials.shown):
             continue
         seen.add(_normalize(name))
@@ -590,6 +638,7 @@ def _label_agreement(
             notice=UNTRUSTED_NOTICE,
             explanation=explanation_block,
             ideas=_ideas_block(points),
+            state_rules=_STATE_RULES,
         ),
         response_schema=_LabelChecks,
     ).parsed
@@ -680,7 +729,7 @@ def _repair(
             update={
                 "course_says": repair.course_says,
                 "hint": repair.hint,
-                "source_refs": repair.source_refs,
+                "source_refs": fix_ref_ids(repair.source_refs, materials.shown),
             }
         )
         if point_problem(candidate, explanation, materials.shown, set()):
@@ -725,6 +774,7 @@ def _run_evaluate(ctx: AgentContext, request: dict) -> list[dict]:
             notice=UNTRUSTED_NOTICE,
             max_points=MAX_POINTS,
             max_refs=MAX_REFS,
+            state_rules=_STATE_RULES,
             concept=wrap_untrusted(concept, source="student topic"),
             explanation=explanation_block,
             materials=materials.block,
@@ -735,7 +785,15 @@ def _run_evaluate(ctx: AgentContext, request: dict) -> list[dict]:
     candidates: list[_Point] = []
     rejected: dict[str, int] = {}
     seen: set[str] = set()
+    named_only = 0
     for p in feedback.points[:MAX_POINTS]:
+        p = p.model_copy(
+            update={"source_refs": fix_ref_ids(p.source_refs, materials.shown)}
+        )
+        demoted = demote_bare_name(p)
+        if demoted is not p:
+            named_only += 1
+            p = demoted
         problem = point_problem(p, explanation, materials.shown, seen)
         if problem:
             rejected[problem] = rejected.get(problem, 0) + 1
@@ -766,6 +824,7 @@ def _run_evaluate(ctx: AgentContext, request: dict) -> list[dict]:
             "points_considered": min(len(feedback.points), MAX_POINTS),
             "rejected_by_code": rejected,
             "label_disagreements": len(candidates) - len(agreed),
+            "named_only": named_only,
             "failed_precheck": len(failed),
             "repaired": len(repaired),
             "passed_agent_check": len(kept),
