@@ -158,6 +158,13 @@ Each point has a state:
 Do NOT make a point about anything the materials neither support nor
 contradict; leave such statements out entirely.
 
+Be thorough about what is missing: the student is here to find their gaps.
+First list every key idea the materials state about this topic, then give
+each one the explanation does not cover its own "missing" point — even
+when everything the student did say is correct. Only return no "missing"
+points if the explanation truly covers every idea the materials state
+about the topic.
+
 For every point:
 - label: a short name for the idea (2-5 words).
 - course_says: what the materials say about it, in one or two sentences,

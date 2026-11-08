@@ -130,6 +130,8 @@ describe("RubberDuck page", () => {
     const feedback = await screen.findByLabelText("Feedback");
     expect(posted[1]).toMatchObject({ mode: "evaluate", concept: "FIFO order", lecture: 5 });
     expect(within(feedback).getByText("2 of 3 points could be verified against your materials.")).toBeTruthy();
+    expect(within(feedback).getByText("1 correct · 0 missing · 1 misconception")).toBeTruthy();
+    expect(within(feedback).getByText(/Each missing or wrong point has a hint/)).toBeTruthy();
     expect(within(feedback).getByText("Hint: Which end does a new element join?")).toBeTruthy();
     // the gap's answer stays hidden until revealed
     expect(within(feedback).queryByText("Enqueue adds at the back.")).toBeNull();

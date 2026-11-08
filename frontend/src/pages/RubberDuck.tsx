@@ -312,6 +312,25 @@ export function RubberDuck({ pollMs = 1500 }: { pollMs?: number }) {
   );
 }
 
+function Summary({ items }: { items: OutputItem[] }) {
+  const count = (state: string) => items.filter((i) => i.payload.state === state).length;
+  const correct = count("correct");
+  const missing = count("missing");
+  const wrong = count("misconception");
+  return (
+    <div className="mb-3 text-sm">
+      <p className="font-medium">
+        {correct} correct · {missing} missing · {wrong} {wrong === 1 ? "misconception" : "misconceptions"}
+      </p>
+      <p className="text-slate-500">
+        {missing + wrong > 0
+          ? "Each missing or wrong point has a hint. Try revising your explanation and click Re-check, or click Reveal to see what your materials say."
+          : "No gaps found: your materials don't state anything about this topic that your explanation missed."}
+      </p>
+    </div>
+  );
+}
+
 function Feedback({
   result,
   explanation,
@@ -332,6 +351,7 @@ function Feedback({
   return (
     <section className={card} aria-label="Feedback">
       <h2 className="mb-2 font-semibold">Feedback</h2>
+      {items.length > 0 && <Summary items={items} />}
       {items.length === 0 ? (
         <p className="text-sm text-amber-700">{notice ?? "Nothing could be checked."}</p>
       ) : (
