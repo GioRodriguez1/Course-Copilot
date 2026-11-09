@@ -1,6 +1,8 @@
 """Content extraction: turn a file path or URL into plain text."""
 
 import hashlib
+import html as html_lib
+import json
 from pathlib import Path
 
 import httpx
@@ -38,9 +40,65 @@ def fetch_url(url: str) -> str:
     return response.text
 
 
+_JSON_SCRIPT_TYPES = {"application/json", "application/ld+json"}
+
+
+def _json_to_html(value) -> str:
+    """Render embedded page data as plain HTML, keeping its text and links.
+
+    Scalars of one object share a line ("date: Sep 01 · title: Lecture 5"),
+    so a dated entry stays together; string values that are themselves
+    HTML (a cell body with <a href> links) are kept as HTML.
+    """
+    if isinstance(value, dict):
+        scalars, blocks = [], []
+        for key, item in value.items():
+            if isinstance(item, (dict, list)):
+                blocks.append(_json_to_html(item))
+            elif isinstance(item, str) and "<" in item and ">" in item:
+                blocks.append(f"<div>{item}</div>")
+            elif item not in (None, ""):
+                scalars.append(f"{_plain(key)}: {_plain(item)}")
+        line = f"<p>{' · '.join(scalars)}</p>" if scalars else ""
+        return f"<div>{line}{''.join(blocks)}</div>"
+    if isinstance(value, list):
+        return "".join(_json_to_html(item) for item in value)
+    if isinstance(value, str) and "<" in value and ">" in value:
+        return f"<div>{value}</div>"
+    return f"<p>{_plain(value)}</p>"
+
+
+def _plain(value) -> str:
+    # unescape first: titles like "Lecture 4 &mdash; ..." are already entities
+    return html_lib.escape(html_lib.unescape(str(value)))
+
+
+def expand_embedded_data(html: str) -> str:
+    """Replace <script type="application/json"> data blocks with readable HTML.
+
+    Some pages (the course schedule among them) ship their content as JSON
+    inside the page and draw it with JavaScript, which we never run. Without
+    this, stripping <script> tags would drop the whole schedule and leave
+    only "this page needs JavaScript". Blocks that aren't valid JSON are
+    left alone (and stripped as before).
+    """
+    soup = BeautifulSoup(html, "html.parser")
+    found = False
+    for script in soup.find_all("script"):
+        if (script.get("type") or "").lower().strip() not in _JSON_SCRIPT_TYPES:
+            continue
+        try:
+            data = json.loads(script.string or "")
+        except ValueError:
+            continue
+        script.replace_with(BeautifulSoup(_json_to_html(data), "html.parser"))
+        found = True
+    return str(soup) if found else html
+
+
 def html_to_text(html: str) -> str:
     """Strip HTML to readable text (links keep their anchor text)."""
-    soup = BeautifulSoup(html, "html.parser")
+    soup = BeautifulSoup(expand_embedded_data(html), "html.parser")
     for element in soup(["script", "style", "nav"]):
         element.decompose()
     text = soup.get_text(separator="\n")
