@@ -45,6 +45,9 @@ export interface AgentRun {
     items_total: number;
     items_dropped: number;
     notes: string[];
+    // set from the agent's ctx.notes (see docs/harness.md §1)
+    agent_notes?: Record<string, unknown>;
+    notice?: string;
   } | null;
   error: string | null;
   created_at: string;
@@ -254,6 +257,9 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ payload: payload ?? null, force }),
     }),
+  run: (runId: number) => request<AgentRun>(`/api/runs/${runId}`),
+  agentOutput: (agentId: string) =>
+    request<{ run: AgentRun | null; items: OutputItem[] }>(`/api/agents/${agentId}/output`),
   costs: () => request<CostSummary>("/api/costs/summary"),
   startQuiz: (text: string, force = false) =>
     request<QuizRun>("/api/quiz/runs", {

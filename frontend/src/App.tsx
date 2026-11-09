@@ -4,6 +4,7 @@ import { NavLink, Route, Routes } from "react-router-dom";
 import { Dashboard } from "./pages/Dashboard";
 import { Quiz } from "./pages/Quiz";
 import { Resources } from "./pages/Resources";
+import { RubberDuck } from "./pages/RubberDuck";
 import { Settings } from "./pages/Settings";
 
 const navClass = ({ isActive }: { isActive: boolean }) =>
@@ -54,6 +55,9 @@ export default function App() {
           <NavLink to="/quiz" className={navClass}>
             Quiz
           </NavLink>
+          <NavLink to="/rubber-duck" className={navClass}>
+            Rubber Duck
+          </NavLink>
           {/* Student-built pages (Assignment Tracker, your own agent's
               surface) register their routes here. */}
           <span className="ml-auto flex items-center gap-2">
@@ -69,6 +73,7 @@ export default function App() {
           <Route path="/" element={<Dashboard />} />
           <Route path="/resources" element={<Resources />} />
           <Route path="/quiz" element={<Quiz />} />
+          <Route path="/rubber-duck" element={<RubberDuck />} />
           <Route path="/settings" element={<Settings />} />
         </Routes>
       </main>
