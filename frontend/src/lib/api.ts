@@ -32,6 +32,26 @@ export interface Manifest {
   trigger: string;
   cacheable: boolean;
   dashboard_widget: boolean;
+  tools?: string[];
+}
+
+// GET /api/agents: each agent with its most recent run (which may still be
+// queued or running) and whether its output is stale.
+export interface AgentSummary {
+  manifest: Manifest;
+  latest_run: AgentRun | null;
+  stale: boolean;
+}
+
+// One row of a run's tool-call trace (GET /api/runs/{id}/tool-calls).
+export interface ToolCallTrace {
+  id: number;
+  step: number;
+  name: string;
+  args: Record<string, unknown>;
+  status: string; // ok | not_allowed | refused | error
+  result_preview: string;
+  created_at: string;
 }
 
 export interface AgentRun {
@@ -258,6 +278,8 @@ export const api = {
       body: JSON.stringify({ payload: payload ?? null, force }),
     }),
   run: (runId: number) => request<AgentRun>(`/api/runs/${runId}`),
+  agents: () => request<AgentSummary[]>("/api/agents"),
+  toolCalls: (runId: number) => request<ToolCallTrace[]>(`/api/runs/${runId}/tool-calls`),
   agentOutput: (agentId: string) =>
     request<{ run: AgentRun | null; items: OutputItem[] }>(`/api/agents/${agentId}/output`),
   costs: () => request<CostSummary>("/api/costs/summary"),

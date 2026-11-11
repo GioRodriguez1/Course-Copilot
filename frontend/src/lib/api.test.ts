@@ -26,6 +26,23 @@ describe("api errors", () => {
   });
 });
 
+describe("assignment tracker endpoints", () => {
+  it("force a run, list agents and fetch a run's tool-call trace", async () => {
+    const fetchMock = fakeFetch(() => ({ body: [] }));
+    await api.triggerRun("repo_progress_agent", undefined, true);
+    await api.agents();
+    await api.toolCalls(7);
+    expect(fetchMock.mock.calls[0][0]).toBe("/api/agents/repo_progress_agent/runs");
+    expect(fetchMock.mock.calls[0][1]?.method).toBe("POST");
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({
+      payload: null,
+      force: true,
+    });
+    expect(fetchMock.mock.calls[1][0]).toBe("/api/agents");
+    expect(fetchMock.mock.calls[2][0]).toBe("/api/runs/7/tool-calls");
+  });
+});
+
 describe("credential endpoints", () => {
   it("check status with GET and save with PUT, never asking for the token", async () => {
     const fetchMock = fakeFetch(() => ({ body: {} }));
