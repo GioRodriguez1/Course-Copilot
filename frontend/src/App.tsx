@@ -1,6 +1,7 @@
 import { Moon, Sun } from "lucide-react";
 import { useState } from "react";
 import { NavLink, Route, Routes } from "react-router-dom";
+import { AssignmentTracker } from "./pages/AssignmentTracker";
 import { Dashboard } from "./pages/Dashboard";
 import { Quiz } from "./pages/Quiz";
 import { Resources } from "./pages/Resources";
@@ -58,8 +59,10 @@ export default function App() {
           <NavLink to="/rubber-duck" className={navClass}>
             Rubber Duck
           </NavLink>
-          {/* Student-built pages (Assignment Tracker, your own agent's
-              surface) register their routes here. */}
+          <NavLink to="/tracker" className={navClass}>
+            Assignment Tracker
+          </NavLink>
+          {/* Student-built pages register their routes here. */}
           <span className="ml-auto flex items-center gap-2">
             <NavLink to="/settings" className={navClass}>
               Settings
@@ -74,6 +77,7 @@ export default function App() {
           <Route path="/resources" element={<Resources />} />
           <Route path="/quiz" element={<Quiz />} />
           <Route path="/rubber-duck" element={<RubberDuck />} />
+          <Route path="/tracker" element={<AssignmentTracker />} />
           <Route path="/settings" element={<Settings />} />
         </Routes>
       </main>
