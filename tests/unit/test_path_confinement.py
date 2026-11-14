@@ -239,3 +239,24 @@ def test_list_files_lists_inside_and_refuses_escapes(repo):
     for bad in ["..", "/", ".git"]:
         with pytest.raises(ToolRefused):
             listing({"path": bad})
+
+
+def test_listing_the_root_never_walks_through_symlinks_or_git(repo, tmp_path):
+    """Listing the whole repo must not follow a directory symlink out of it
+    or into .git, nor list nested .git metadata. A file symlink that leads
+    out may show up by name, but reading it is still refused."""
+    (tmp_path / "outside").mkdir()
+    (tmp_path / "outside" / "stolen.txt").write_text("TOP SECRET\n")
+    os.symlink(tmp_path / "outside", repo / "src" / "up")
+    os.symlink(repo / ".git", repo / "meta")
+    os.symlink(tmp_path / "secret.txt", repo / "notes.txt")
+    (repo / "vendor" / ".git").mkdir(parents=True)
+    (repo / "vendor" / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+
+    files = _tool(repo, "list_files").handler({})["files"]
+    assert not any(
+        f.startswith(("src/up/", "meta/")) or ".git/" in f or "stolen" in f
+        for f in files
+    ), files
+    with pytest.raises(ToolRefused, match="symlink"):
+        _tool(repo, "read_file").handler({"path": "notes.txt"})

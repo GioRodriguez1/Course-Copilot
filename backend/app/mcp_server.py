@@ -395,6 +395,20 @@ def redact(text: str) -> str:
     return text
 
 
+# A dict key that names a credential ("password", "api_key", "gitlab_token",
+# "privateToken", ...). Its scalar value is redacted whole: the string
+# patterns above only see "key=value" text, not structured JSON.
+_SECRET_KEY = re.compile(
+    r"(?:secret|token|passw(?:or)?d|pwd|api[_-]?key|private[_-]?key|"
+    r"access[_-]?key|credentials?|authorization)$",
+    re.I,
+)
+
+
+def _secret_key(key: Any) -> bool:
+    return bool(_SECRET_KEY.search(str(key)))
+
+
 def _safe(value: Any, limit: int = MAX_STRING, depth: int = 0) -> Any:
     """Deep-copy a JSON value with every string redacted and capped."""
     if isinstance(value, str):
@@ -407,7 +421,14 @@ def _safe(value: Any, limit: int = MAX_STRING, depth: int = 0) -> Any:
     if isinstance(value, list | tuple):
         return [_safe(v, limit, depth + 1) for v in list(value)[:MAX_LIST]]
     if isinstance(value, dict):
-        return {str(k): _safe(v, limit, depth + 1) for k, v in value.items()}
+        return {
+            str(k): (
+                "[redacted]"
+                if _secret_key(k) and not isinstance(v, dict | list | tuple)
+                else _safe(v, limit, depth + 1)
+            )
+            for k, v in value.items()
+        }
     return _safe(str(value), limit, depth)
 
 
@@ -418,6 +439,8 @@ def _safe_evidence(value: Any, depth: int = 0) -> Any:
             str(k): (
                 "[omitted: raw resource content is not returned over MCP]"
                 if str(k).lower() in _RAW_KEYS
+                else "[redacted]"
+                if _secret_key(k) and not isinstance(v, dict | list | tuple)
                 else _safe_evidence(v, depth + 1)
             )
             for k, v in value.items()

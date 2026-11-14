@@ -74,7 +74,9 @@ _FORGED_MARKER = re.compile(
     rf"[<＜﹤]{_FILL}/?{_FILL}untrusted[\s_\-​-‍⁠﻿]*content",
     re.IGNORECASE,
 )
-_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f  ]")
+# C0/C1 controls plus the Unicode line/paragraph separators: every character
+# str.splitlines() (or a tokenizer) might treat as a line break.
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 
 
 def neutralize_markers(text: str) -> str:
