@@ -387,6 +387,95 @@ def test_no_credential_or_raw_repo_file_is_returned(server, db, schedule):
     assert step["result"].startswith("[omitted")
 
 
+def test_secrets_under_credential_named_keys_are_redacted(server, db, schedule):
+    """Structured JSON hides a secret from the "KEY=value" text patterns:
+    {"password": "hunter2"}. A credential-named key redacts its value
+    wherever it appears: payload fields, nested values, evidence."""
+    seed_run(
+        db,
+        "repo_progress_agent",
+        [
+            {
+                "label": "P4",
+                "state": "on_track",
+                "detail": "ok",
+                "config": {"db": {"password": "hunter2"}, "api_key": "sk-live-123"},
+                "source_refs": [
+                    {
+                        "resource_item_id": schedule.id,
+                        "evidence": {
+                            "head_commit": "acb3df63",
+                            "args": {"privateToken": "tok-zzz", "path": "a.py"},
+                            "gitlab_token": "plain-pat-value",
+                        },
+                    }
+                ],
+            }
+        ],
+        archetype="status_item",
+    )
+    out = body(call(server, "get_agent_output", {"agent_id": "repo_progress_agent"}))
+    text = json.dumps(out)
+    for secret in ("hunter2", "sk-live-123", "tok-zzz", "plain-pat-value"):
+        assert secret not in text
+    payload = out["items"][0]["payload"]
+    assert payload["config"]["db"]["password"] == "[redacted]"
+    evidence = payload["source_refs"][0]["evidence"]
+    # ordinary provenance is untouched
+    assert evidence["head_commit"] == "acb3df63"
+    assert evidence["args"]["path"] == "a.py"
+
+
+@pytest.mark.parametrize(
+    ("name", "args"),
+    [
+        ("get_agent_output", {"agent_id": 123}),
+        ("get_agent_output", {"agent_id": ["deadline_agent"]}),
+        ("get_agent_output", {"agent_id": None}),
+        ("get_agent_output", {"agent_id": "DEADLINE_AGENT"}),
+        ("get_agent_output", {"agent_id": "a" * 100_000}),
+        ("get_agent_output", {"agent_id": "deadline_agent/../quiz_agent"}),
+        ("request_quiz", {"text": 5}),
+        ("request_quiz", {"text": ["quiz me"]}),
+        ("request_quiz", {"text": {"text": "quiz me"}}),
+        ("request_quiz", {}),
+        ("delete_everything", {}),
+        ("read_credentials", {"credential_ref": "gitlab-pat"}),
+    ],
+)
+def test_malformed_or_unknown_calls_are_tool_errors_with_no_side_effect(
+    server, db, enqueued, name, args
+):
+    result = call(server, name, args)
+    assert result.is_error
+    assert len(result.content[0].text) < 3_000  # a 100k id isn't echoed back
+    assert enqueued == []
+    assert db.query(AgentRun).count() == 0
+
+
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "copilot://agents/../output",
+        "copilot://agents/..%2F..%2Fetc%2Fpasswd/output",
+        "copilot://agents/deadline_agent/output/../../credentials",
+        "copilot://agents/DEADLINE_AGENT/output",
+        "copilot://credentials",
+        "file:///etc/passwd",
+    ],
+)
+def test_hostile_resource_uris_are_errors(server, uri):
+    async def go():
+        async with Client(server) as client:
+            try:
+                await client.read_resource(uri)
+            except MCPError as exc:
+                return exc
+            return None
+
+    assert isinstance(anyio.run(go), MCPError)
+
+
 def test_redact_handles_common_secret_shapes():
     text = (
         "DB_PASSWORD=hunter2\nAuthorization: Bearer abc.def\n"
