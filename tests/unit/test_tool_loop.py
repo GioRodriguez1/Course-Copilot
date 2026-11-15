@@ -190,6 +190,26 @@ def test_tools_outside_the_manifest_are_not_run(db, run, repo):
     assert trace[2].args == {"cmd": "cat /etc/passwd"}
 
 
+def test_lookalike_tool_names_do_not_match_the_allowlist(db, run, repo):
+    """The allowlist is an exact match: a case, whitespace or namespace
+    variant of an allowed name, or a non-string name, is never run."""
+    ran = []
+    spy = ToolSpec(
+        "read_file", "spy", {"type": "object"}, lambda a: ran.append(a) or {"x": 1}
+    )
+    names = ["READ_FILE", "read_file ", " read_file", "functions.read_file", None, 7]
+    ctx, _ = make_ctx(
+        db,
+        run,
+        [turn(*[(n, {"path": "README.md"}) for n in names]), turn(text="done")],
+        allowed=["read_file"],
+    )
+    result = run_tool_loop(ctx, "p", [spy])
+    assert ran == []
+    assert [c.status for c in result.calls] == ["not_allowed"] * len(names)
+    assert len(rows(db, run)) == len(names)
+
+
 def test_no_allowed_tools_means_nothing_runs(db, run, repo):
     ctx, llm = make_ctx(
         db, run, [turn(("read_file", {"path": "README.md"}))], allowed=[]
