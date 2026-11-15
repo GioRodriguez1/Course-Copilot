@@ -121,7 +121,11 @@ def test_returns_verified_qa_items_with_run_notes(db, registry, lectures, enqueu
     items = _verified(run)
     assert len(items) == 2
     payload = items[0].payload
-    assert payload["correct_index"] == 0
+    # options are shuffled; the index still points at the right one
+    assert payload["choices"][payload["correct_index"]] == "adds to top"
+    assert sorted(payload["choices"]) == sorted(
+        ["adds to top", "removes", "sorts", "copies"]
+    )
     assert payload["topic"] == "stacks"
     assert payload["source_refs"][0]["resource_item_id"] == s4.id
     # request bookkeeping lives in the run summary, not in the judged item
@@ -812,3 +816,31 @@ def test_same_request_is_served_from_cache(db, registry, lectures, enqueued):
 
     assert again.from_cache is True and again.reused_run_id == first.id
     assert other.from_cache is False
+
+
+# ── Choice shuffling ─────────────────────────────────────────────────────────
+
+
+def test_shuffle_keeps_every_choice_and_tracks_the_answer():
+    choices = ["right", "wrong 1", "wrong 2", "wrong 3"]
+    shuffled, index = quiz_agent.shuffle_choices("Q?", choices, 0)
+
+    assert sorted(shuffled) == sorted(choices)
+    assert shuffled[index] == "right"
+
+
+def test_shuffle_is_stable_for_the_same_question():
+    choices = ["a", "b", "c", "d"]
+    assert quiz_agent.shuffle_choices("Q?", choices, 2) == (
+        quiz_agent.shuffle_choices("Q?", choices, 2)
+    )
+
+
+def test_answer_position_is_not_always_where_the_model_put_it():
+    # models tend to put the right answer first; after shuffling it must
+    # land in every position across a quiz's worth of questions
+    positions = {
+        quiz_agent.shuffle_choices(f"Question {n}?", ["r", "w1", "w2", "w3"], 0)[1]
+        for n in range(40)
+    }
+    assert positions == {0, 1, 2, 3}

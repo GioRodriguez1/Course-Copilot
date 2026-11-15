@@ -180,17 +180,40 @@ def _ids(client, run_id):
     ]
 
 
+# The agent shuffles multiple-choice options, so tests find answers by text.
+_RIGHT_ANSWER = {
+    "What does push do?": "adds to top",
+    "What does dequeue do?": "removes the front",
+}
+
+
+def _answer_key(questions):
+    """[(item_id, right_index, a_wrong_index)] for each question, in order."""
+    key = []
+    for q in questions:
+        right = q["choices"].index(_RIGHT_ANSWER[q["question"]])
+        wrong = next(i for i in range(len(q["choices"])) if i != right)
+        key.append((q["item_id"], right, wrong))
+    return key
+
+
+def _key(client, run_id):
+    return _answer_key(client.get(f"/api/quiz/runs/{run_id}").json()["questions"])
+
+
 def test_attempt_is_scored_and_persisted(client, db, notes):
     run_id = _start_and_run(client, db, _llm(notes))
-    push, dequeue = _ids(client, run_id)
+    (push, push_right, _), (dequeue, dequeue_right, dequeue_wrong) = _key(
+        client, run_id
+    )
 
     response = client.post(
         "/api/quiz/attempts",
         json={
             "run_id": run_id,
             "answers": [
-                {"item_id": push, "answer_index": 0},  # right
-                {"item_id": dequeue, "answer_index": 3},  # wrong
+                {"item_id": push, "answer_index": push_right},
+                {"item_id": dequeue, "answer_index": dequeue_wrong},
             ],
         },
     )
@@ -200,7 +223,8 @@ def test_attempt_is_scored_and_persisted(client, db, notes):
     assert body["score"] == 1 and body["total"] == 2
     wrong = body["questions"][1]
     assert wrong["is_correct"] is False
-    assert wrong["student_answer_index"] == 3 and wrong["correct_index"] == 1
+    assert wrong["student_answer_index"] == dequeue_wrong
+    assert wrong["correct_index"] == dequeue_right
     assert wrong["source_refs"][0]["excerpt"] == "dequeue removes the front"
 
     attempt = db.get(QuizAttempt, body["id"])
@@ -211,19 +235,22 @@ def test_attempt_is_scored_and_persisted(client, db, notes):
     assert attempt.resolved_scope["requested"] == 2
     rows = db.query(QuizAttemptQuestion).order_by(QuizAttemptQuestion.id).all()
     assert [(r.topic, r.student_answer_index, r.is_correct) for r in rows] == [
-        ("stacks", 0, True),
-        ("queues", 3, False),
+        ("stacks", push_right, True),
+        ("queues", dequeue_wrong, False),
     ]
-    assert rows[0].question_payload["correct_index"] == 0
+    assert rows[0].question_payload["correct_index"] == push_right
 
 
 def test_unanswered_questions_are_saved_as_incorrect(client, db, notes):
     run_id = _start_and_run(client, db, _llm(notes))
-    push, _ = _ids(client, run_id)
+    (push, push_right, _), _ = _key(client, run_id)
 
     body = client.post(
         "/api/quiz/attempts",
-        json={"run_id": run_id, "answers": [{"item_id": push, "answer_index": 0}]},
+        json={
+            "run_id": run_id,
+            "answers": [{"item_id": push, "answer_index": push_right}],
+        },
     ).json()
 
     assert body["score"] == 1 and body["total"] == 2
@@ -236,15 +263,17 @@ def test_attempt_on_a_cached_run_links_the_run_with_the_questions(client, db, no
     cached = client.post(
         "/api/quiz/runs", json={"text": "Quiz me on lectures 4 and 5, 2 questions"}
     ).json()
-    push, dequeue = (q["item_id"] for q in cached["questions"])
+    (push, push_right, _), (dequeue, dequeue_right, _) = _answer_key(
+        cached["questions"]
+    )
 
     body = client.post(
         "/api/quiz/attempts",
         json={
             "run_id": cached["run_id"],
             "answers": [
-                {"item_id": push, "answer_index": 0},
-                {"item_id": dequeue, "answer_index": 1},
+                {"item_id": push, "answer_index": push_right},
+                {"item_id": dequeue, "answer_index": dequeue_right},
             ],
         },
     ).json()
@@ -255,8 +284,8 @@ def test_attempt_on_a_cached_run_links_the_run_with_the_questions(client, db, no
 
 def test_every_attempt_is_kept(client, db, notes):
     run_id = _start_and_run(client, db, _llm(notes))
-    push, _ = _ids(client, run_id)
-    for answer in (0, 2):
+    (push, push_right, push_wrong), _ = _key(client, run_id)
+    for answer in (push_right, push_wrong):
         client.post(
             "/api/quiz/attempts",
             json={
