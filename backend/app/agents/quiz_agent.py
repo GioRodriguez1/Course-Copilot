@@ -47,6 +47,8 @@ enters a prompt only inside wrap_untrusted markers.
 Request payload: {"text": "<the student's free text>"}.
 """
 
+import hashlib
+import random
 import re
 from datetime import date, datetime
 
@@ -459,13 +461,37 @@ class _SinglePass(VerificationPolicy):
     max_attempts = 1
 
 
+def shuffle_choices(
+    question: str, choices: list[str], correct_index: int
+) -> tuple[list[str], int]:
+    """Reorder multiple-choice options so the answer's position carries no hint.
+
+    Models tend to put the correct option first; left as-is, always picking
+    "A" scores well. The order is seeded by the question and its options, so
+    the same question always gets the same order (stable across re-renders
+    and tests) while different questions get different ones.
+    """
+    seed = hashlib.sha256("\x1f".join([question, *choices]).encode("utf-8")).hexdigest()
+    order = list(range(len(choices)))
+    random.Random(seed).shuffle(order)
+    return [choices[i] for i in order], order.index(correct_index)
+
+
 def _to_payload(q: _Question, fmt: str) -> dict:
-    """The qa_item: only what the verifier should judge, plus its citation."""
-    choices = TF_CHOICES if fmt == "true_false" else [c.strip() for c in q.choices]
+    """The qa_item: only what the verifier should judge, plus its citation.
+
+    Multiple-choice options are shuffled (true/false keeps True, False)."""
+    question = q.question.strip()
+    if fmt == "true_false":
+        choices, correct_index = TF_CHOICES, q.correct_index
+    else:
+        choices, correct_index = shuffle_choices(
+            question, [c.strip() for c in q.choices], q.correct_index
+        )
     return {
-        "question": q.question.strip(),
+        "question": question,
         "choices": choices,
-        "correct_index": q.correct_index,
+        "correct_index": correct_index,
         "topic": q.topic.strip(),
         "source_refs": [r.model_dump() for r in q.source_refs],
     }

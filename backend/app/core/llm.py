@@ -42,6 +42,10 @@ class FunctionCall:
 
     name: str
     args: dict
+    # Opaque token Gemini attaches to a function call; it must be sent back
+    # unchanged with that call on the next turn (thinking models reject the
+    # request otherwise). None for fakes and models that don't send one.
+    thought_signature: bytes | None = None
 
 
 @dataclass
@@ -80,23 +84,31 @@ def _to_sdk_contents(messages: list[Message]) -> list:
         elif role == "model":
             parts = [types.Part(text=message["text"])] if message.get("text") else []
             parts += [
-                types.Part(function_call=types.FunctionCall(name=c.name, args=c.args))
+                types.Part(
+                    function_call=types.FunctionCall(name=c.name, args=c.args),
+                    thought_signature=getattr(c, "thought_signature", None),
+                )
                 for c in message.get("function_calls", [])
             ]
             contents.append(types.Content(role="model", parts=parts))
         elif role == "tool":
-            contents.append(
-                types.Content(
-                    role="user",
-                    parts=[
-                        types.Part(
-                            function_response=types.FunctionResponse(
-                                name=message["name"], response=message["response"]
-                            )
-                        )
-                    ],
+            part = types.Part(
+                function_response=types.FunctionResponse(
+                    name=message["name"], response=message["response"]
                 )
             )
+            # Gemini requires every response to one model turn's function
+            # calls in a single content, one part per call (parallel calls).
+            previous = contents[-1] if contents else None
+            if (
+                previous is not None
+                and previous.role == "user"
+                and previous.parts
+                and all(p.function_response is not None for p in previous.parts)
+            ):
+                previous.parts.append(part)
+            else:
+                contents.append(types.Content(role="user", parts=[part]))
         else:
             raise ValueError(f"unknown message role {role!r}")
     return contents
@@ -220,7 +232,9 @@ class LlmClient:
             text="".join(p.text for p in parts if p.text),
             function_calls=[
                 FunctionCall(
-                    name=p.function_call.name, args=dict(p.function_call.args or {})
+                    name=p.function_call.name,
+                    args=dict(p.function_call.args or {}),
+                    thought_signature=p.thought_signature,
                 )
                 for p in parts
                 if p.function_call
